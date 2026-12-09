@@ -1,0 +1,133 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+  Rupee Vault palette — Ocean Blue + Mint
+  Primary blue  #106EBE
+  Accent mint   #0FFCBE
+  Deep navy     #062B4A
+*/
+
+:root {
+  --bg-canvas: #f1f8fd;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #eaf5fc;
+  --bg-surface-elevated: #ffffff;
+  --bg-hover: #e0f1fb;
+  --bg-sidebar: #f8fcff;
+  --bg-input: #ffffff;
+
+  --text-primary: #0a2540;
+  --text-secondary: #355773;
+  --text-muted: #65829b;
+  --text-link: #0b63a8;
+
+  --border-subtle: #d9e9f5;
+  --border-strong: #b9d6e8;
+  --border-focus: #106ebe;
+
+  /* Brand tokens consumed by Tailwind (space-separated RGB keeps /opacity working) */
+  --brand-deep-rgb: 6 43 74;
+  --brand-mid-rgb: 16 110 190;
+  --brand-accent-rgb: 16 110 190;
+  --brand-mint-rgb: 15 252 190;
+  --brand-on-accent: #04263c;
+
+  --brand-gradient: linear-gradient(135deg, #0a3a62 0%, #106ebe 55%, #0b76b4 100%);
+  --header-gradient:
+    radial-gradient(120% 170% at 88% -25%, rgba(15, 252, 190, 0.32) 0%, rgba(15, 252, 190, 0) 55%),
+    linear-gradient(135deg, #062b4a 0%, #0a4a7a 48%, #106ebe 100%);
+  --sidebar-active: linear-gradient(90deg, #0a4a7a 0%, #106ebe 100%);
+  --accent-gradient: linear-gradient(135deg, #0ffcbe 0%, #2ee6cd 45%, #106ebe 100%);
+  --footer-gradient: linear-gradient(135deg, #062b4a 0%, #0a4a7a 55%, #106ebe 100%);
+
+  --status-success-bg: #e7fbf4;
+  --status-success-text: #067a5e;
+  --status-success-border: #b3f0dd;
+
+  --status-warning-bg: #fffbeb;
+  --status-warning-text: #b45309;
+  --status-warning-border: #fde68a;
+
+  --status-info-bg: #e8f3fc;
+  --status-info-text: #0b63a8;
+  --status-info-border: #bfdcf2;
+
+  --status-escrow-bg: #e6fbf6;
+  --status-escrow-text: #087f68;
+  --status-escrow-border: #b5f2e5;
+
+  --status-danger-bg: #fef2f2;
+  --status-danger-text: #b91c1c;
+  --status-danger-border: #fecaca;
+}
+
+[data-theme='dark'] {
+  --bg-canvas: #050f1c;
+  --bg-surface: #0a1c30;
+  --bg-surface-subtle: #0e2740;
+  --bg-surface-elevated: #112f4c;
+  --bg-hover: #123554;
+  --bg-sidebar: #071625;
+  --bg-input: #0a1f35;
+
+  --text-primary: #f2f8fd;
+  --text-secondary: #a9c6dc;
+  --text-muted: #7f9db5;
+  --text-link: #7dc4f7;
+
+  --border-subtle: rgba(148, 190, 220, 0.16);
+  --border-strong: rgba(148, 190, 220, 0.3);
+  --border-focus: #0ffcbe;
+
+  --brand-deep-rgb: 6 43 74;
+  --brand-mid-rgb: 16 110 190;
+  --brand-accent-rgb: 16 110 190;
+  --brand-mint-rgb: 15 252 190;
+  --brand-on-accent: #04263c;
+
+  --brand-gradient: linear-gradient(135deg, #0a3a62 0%, #106ebe 55%, #0b8ec4 100%);
+  --header-gradient:
+    radial-gradient(120% 170% at 88% -25%, rgba(15, 252, 190, 0.24) 0%, rgba(15, 252, 190, 0) 55%),
+    linear-gradient(135deg, #04101d 0%, #062b4a 48%, #0a4a7a 100%);
+  --sidebar-active: linear-gradient(90deg, #0a4a7a 0%, #106ebe 100%);
+  --accent-gradient: linear-gradient(135deg, #0ffcbe 0%, #2ee6cd 45%, #106ebe 100%);
+  --footer-gradient: linear-gradient(135deg, #04101d 0%, #062b4a 55%, #0a4a7a 100%);
+
+  --status-success-bg: rgba(15, 252, 190, 0.12);
+  --status-success-text: #5ef2cf;
+  --status-success-border: rgba(15, 252, 190, 0.32);
+
+  --status-warning-bg: rgba(245, 158, 11, 0.14);
+  --status-warning-text: #fbbf24;
+  --status-warning-border: rgba(245, 158, 11, 0.35);
+
+  --status-info-bg: rgba(56, 152, 236, 0.16);
+  --status-info-text: #7dc4f7;
+  --status-info-border: rgba(56, 152, 236, 0.38);
+
+  --status-escrow-bg: rgba(45, 212, 191, 0.14);
+  --status-escrow-text: #7ff2e2;
+  --status-escrow-border: rgba(45, 212, 191, 0.34);
+
+  --status-danger-bg: rgba(239, 68, 68, 0.14);
+  --status-danger-text: #f87171;
+  --status-danger-border: rgba(239, 68, 68, 0.35);
+}
+
+@layer base {
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: 'Inter', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+  }
+}
