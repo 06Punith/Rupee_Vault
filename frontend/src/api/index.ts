@@ -643,35 +643,6 @@ export async function suspendPolicy(policyId: string, suspended: boolean): Promi
   return res;
 }
 
-export async function submitPolicy(policyId: string): Promise<{ data: Policy }> {
-  const res = await apiRequest<{ data: Policy }>(`/policies/${policyId}/submit`, {
-    method: 'POST',
-  });
-  await refreshStore();
-  return res;
-}
-
-export async function commentOnPolicy(policyId: string, comment: string): Promise<{ data: Policy }> {
-  const res = await apiRequest<{ data: Policy }>(`/policies/${policyId}/comments`, {
-    method: 'POST',
-    body: JSON.stringify({ comment }),
-  });
-  await refreshStore();
-  return res;
-}
-
-export async function approvePolicy(
-  policyId: string,
-  params: { decision: 'approved' | 'rejected'; reason?: string }
-): Promise<{ data: Policy }> {
-  const res = await apiRequest<{ data: Policy }>(`/policies/${policyId}/decision`, {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-  await refreshStore();
-  return res;
-}
-
 export async function updateErpIntegration(
   integrationId: string,
   updates: { endpointUrl: string; connected?: boolean }

@@ -1,7 +1,7 @@
 import React from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ColumnDef } from '@tanstack/react-table';
-import { ArrowUpRight, CheckCircle2, FileText, IndianRupee, Landmark, LifeBuoy, Lock, MessageSquareWarning, Plus, RefreshCw, Search, Store, Tags, Trash2, Users, Vault } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, FileText, IndianRupee, Landmark, Lock, MessageSquareWarning, Plus, RefreshCw, Search, Store, Tags, Trash2, Users, Vault } from 'lucide-react';
 import { Allocation, CompanyBill, ExpenseReceipt, Vendor, Wallet } from '@/types';
 import {
     clawbackAllocation,
@@ -58,7 +58,6 @@ export const FinanceDashboard: React.FC = () => {
     const declinedCount = transactions.filter((t) => t.decision === 'declined').length;
     const escrowLocked = escrows.reduce((s, e) => s + e.lockedAmountInr, 0);
     const activePoliciesCount = policies.filter((p) => p.status === 'active').length;
-    const pendingPoliciesCount = policies.filter((p) => p.status === 'pending_approval').length;
     const expiringSoon = allocations.filter((a) => a.status === 'active' && daysUntil(a.expiresAt) <= thresholdDays).length;
 
     const sevenDayTrend = React.useMemo(() => buildSevenDayTrend(transactions), [transactions]);
@@ -74,7 +73,6 @@ export const FinanceDashboard: React.FC = () => {
                 breadcrumbs={['Finance', 'Dashboard']}
                 action={
                     <div className="flex flex-wrap gap-2">
-                        <Link to="/app/support"><Button variant="outline"><LifeBuoy className="w-4 h-4" /> Support</Button></Link>
                         <Link to="/finance/allocations"><Button><Plus className="w-4 h-4" /> Issue Tagged e₹</Button></Link>
                     </div>
                 }
@@ -83,7 +81,7 @@ export const FinanceDashboard: React.FC = () => {
                 <StatCard title="Master Treasury Balance" value={formatINR(treasury)} isMoney icon={<Vault className="w-5 h-5" />} />
                 <StatCard title="Active Allocated e₹" value={formatINR(allocated)} isMoney icon={<Tags className="w-5 h-5" />} subtitle={`Expiring within ${thresholdDays}d: ${expiringSoon} tag(s)`} />
                 <StatCard title="Escrow Locked Vault" value={formatINR(escrowLocked)} isMoney icon={<Lock className="w-5 h-5" />} />
-                <StatCard title="Active Policies" value={activePoliciesCount} icon={<CheckCircle2 className="w-5 h-5" />} subtitle={`${pendingPoliciesCount} awaiting approval • ${declinedCount} blocked txns (${formatINR(spent)} settled)`} />
+                <StatCard title="Active Policies" value={activePoliciesCount} icon={<CheckCircle2 className="w-5 h-5" />} subtitle={`${declinedCount} blocked txns (${formatINR(spent)} settled)`} />
             </div>
 
             <div className="grid lg:grid-cols-2 gap-6">

@@ -143,7 +143,7 @@ export function seedReferenceData(db: Database.Database): void {
   const roles: Array<[string, string, string, string, number]> = [
     ['super_admin', 'Super Admin', 'Manages organisations, SaaS plans & platform billing. Zero fund visibility.', '/platform/dashboard', 0],
     ['org_admin', 'Org Admin & Finance', 'Manages policies, users, treasury & accounting.', '/finance/dashboard', 0],
-    ['finance', 'Finance', 'Co-manages treasury, policy approvals, escrows, payables & accounting.', '/finance/dashboard', 0],
+    ['finance', 'Finance', 'Co-manages treasury, policy controls, escrows, payables & accounting.', '/finance/dashboard', 0],
     ['employee', 'Employee', 'Spends within policy tags & uploads receipts. Cannot edit rules.', '/employee/dashboard', 1],
     ['vendor', 'Vendor', 'Submits GRNs & GST invoices. Cannot release own escrow.', '/vendor/dashboard', 1],
   ];
@@ -297,7 +297,6 @@ export function seedReferenceData(db: Database.Database): void {
     ['/employee/wallet', 'My Wallet & Funds', 'Employee Spend', ['employee'], 'Wallet'],
     ['/employee/pay', 'Pay with e₹', 'Employee Spend', ['employee'], 'QrCode'],
     ['/employee/transactions', 'My Transactions', 'Employee Spend', ['employee'], 'ListOrdered'],
-    ['/employee/proofs', 'Proof & Expenses', 'Employee Spend', ['employee'], 'Upload'],
     ['/vendor/dashboard', 'Vendor Dashboard', 'Vendor Portal', ['vendor'], 'LayoutDashboard'],
     ['/vendor/escrows', 'Escrows & Milestones', 'Vendor Portal', ['vendor'], 'Lock'],
     ['/vendor/submit', 'Submit Invoice / GRN', 'Vendor Portal', ['vendor'], 'FileUp'],
@@ -354,8 +353,8 @@ export function seedReferenceData(db: Database.Database): void {
     ],
     [
       'faq-maker-checker',
-      'How is maker-checker enforced?',
-      'A Finance checker cannot approve any budget policy they authored, and vendors can never release their own milestone escrows.',
+      'How are policy changes controlled?',
+      'Every policy change is versioned and audited, and vendors can never release their own milestone escrows.',
       1,
       2,
     ],
@@ -494,8 +493,8 @@ export function seedReferenceData(db: Database.Database): void {
     ['hl-rw-4', 'role_workflow', 'Employee', 'Upload receipt & auto-refund', 'Submit proof of spend; unspent e₹ sweeps back to treasury on expiry.', 'CalendarClock', 3],
     ['hl-comp-1', 'compliance', '', 'Hash-Chained Audit Log', 'Every policy, allocation, and release links to prevHash for tamper verification.', 'ShieldCheck', 0],
     ['hl-comp-2', 'compliance', '', 'Double-Entry Ledger', 'Balanced Dr/Cr journal vouchers generated automatically with GST input credit lines.', 'FileCheck2', 1],
-    ['hl-comp-3', 'compliance', '', 'Maker-Checker Controls', 'Policy creators are programmatically blocked from approving their own rules.', 'Lock', 2],
-    ['hl-ctrl-1', 'built_in_controls', '', 'Maker-checker approval', 'The policy author can never approve their own budget rule.', 'ShieldCheck', 0],
+    ['hl-comp-3', 'compliance', '', 'Immutable Audit Trail', 'Every policy change is versioned with a tamper-evident hash.', 'Lock', 2],
+    ['hl-ctrl-1', 'built_in_controls', '', 'Deterministic Rule Engine', 'Budget rules are evaluated at settlement with no manual override.', 'ShieldCheck', 0],
     ['hl-ctrl-2', 'built_in_controls', '', 'Idempotent settlement', 'Retries cannot double-spend an allocation or release an escrow twice.', 'Lock', 1],
     ['hl-ctrl-3', 'built_in_controls', '', 'Automatic refunds', 'Unspent e₹ sweeps back to Master Treasury on allocation expiry.', 'CheckCircle2', 2],
   ];
@@ -794,7 +793,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
         description: 'Controlled procurement for Bengaluru & Mumbai branch ops.',
         budgetInr: 25000,
         spentInr: 0,
-        status: 'pending_approval',
+        status: 'active',
         suspended: false,
         suspendedAt: null,
         rules: opsRules,
@@ -1117,7 +1116,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
     const rawAudit: Array<Omit<AuditLogEntry, 'prevHash' | 'hash'>> = [
       { id: 'aud-01', scope: 'platform', actorId: 'U-001', actorName: 'Aarav Sen', action: 'ORG_PROVISIONED', target: 'Acme Industries Pvt Ltd (Growth Plan)', timestamp: addDaysIso(-12) },
       { id: 'aud-02', scope: 'org', actorId: 'U-101', actorName: 'Meera Deshmukh', action: 'POLICY_CREATED', target: 'Q4 Domestic Client Travel (e₹)', timestamp: addDaysIso(-10) },
-      { id: 'aud-03', scope: 'org', actorId: 'U-102', actorName: 'Rajesh Kulkarni', action: 'POLICY_APPROVED', target: 'Q4 Domestic Client Travel (e₹)', timestamp: addDaysIso(-9) },
+      { id: 'aud-03', scope: 'org', actorId: 'U-102', actorName: 'Rajesh Kulkarni', action: 'POLICY_CREATED', target: 'Q4 Domestic Client Travel (e₹)', timestamp: addDaysIso(-9) },
       { id: 'aud-04', scope: 'org', actorId: 'U-102', actorName: 'Rajesh Kulkarni', action: 'ESCROW_MILESTONE_RELEASED', target: 'CloudScale Phase 1 (₹1,50,000)', timestamp: addDaysIso(-14) },
     ];
     const insertAudit = db.prepare(`
@@ -1132,7 +1131,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
     }
 
     const notifications: NotificationItem[] = [
-      { id: 'notif-01', title: 'Policy Awaiting Approval', message: 'Meera Deshmukh submitted "Regional Office Supplies & Cloud" (₹25,000).', targetRoles: ['org_admin', 'finance'], read: false, timestamp: addDaysIso(-1) },
+      { id: 'notif-01', title: 'Policy Activated', message: 'Meera Deshmukh created "Regional Office Supplies & Cloud" (₹25,000).', targetRoles: ['org_admin', 'finance'], read: false, timestamp: addDaysIso(-1) },
       { id: 'notif-02', title: 'Milestone 2 GRN Submitted', message: 'CloudScale Systems uploaded GRN-PHASE2-SIGNED.pdf for verification.', targetRoles: ['org_admin', 'finance', 'vendor'], read: false, timestamp: addDaysIso(-1) },
       { id: 'notif-03', title: 'Allocation Expiring in 5 Days', message: 'Ananya Iyer’s Q4 travel tag (₹8,500 remaining) sweeps back soon.', targetRoles: ['org_admin', 'finance', 'employee'], read: false, timestamp: now },
     ];

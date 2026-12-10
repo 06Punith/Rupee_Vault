@@ -4,10 +4,9 @@ import { ColumnDef } from '@tanstack/react-table';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Eye, FileCheck2, KeyRound, LifeBuoy, Plus, Tags, Upload, Users, Vault } from 'lucide-react';
+import { Eye, FileCheck2, KeyRound, Plus, Tags, Upload, Users, Vault } from 'lucide-react';
 import { Policy, PolicyRules, User } from '@/types';
 import {
-    approvePolicy,
     bulkImportUsers,
     createPolicy,
     fetchPolicies,
@@ -20,7 +19,6 @@ import {
     fetchWallets,
     inviteUser,
     resetUserPassword,
-    submitPolicy,
     suspendPolicy,
     updateUser,
     UserDetailPayload,
@@ -51,7 +49,6 @@ export const OrgDashboard: React.FC = () => {
     }, []);
 
     const activePoliciesCount = policies.filter((p) => p.status === 'active').length;
-    const pendingPoliciesCount = policies.filter((p) => p.status === 'pending_approval').length;
     const suspendedPoliciesCount = policies.filter((p) => p.status === 'suspended').length;
     const treasury = wallets.find((w) => w.ownerType === 'treasury')?.balanceInr || 0;
 
@@ -63,7 +60,6 @@ export const OrgDashboard: React.FC = () => {
 
     const policyStatusData = [
         { name: 'Active', value: activePoliciesCount },
-        { name: 'Pending', value: pendingPoliciesCount },
         { name: 'Suspended', value: suspendedPoliciesCount },
     ];
 
@@ -80,9 +76,6 @@ export const OrgDashboard: React.FC = () => {
                 breadcrumbs={['Org & Finance', 'Dashboard']}
                 action={
                     <div className="flex flex-wrap gap-2">
-                        <Link to="/app/support">
-                            <Button variant="outline"><LifeBuoy className="w-4 h-4" /> Support</Button>
-                        </Link>
                         <Link to="/finance/allocations">
                             <Button variant="secondary"><Tags className="w-4 h-4" /> Issue Tagged e₹</Button>
                         </Link>
@@ -92,9 +85,9 @@ export const OrgDashboard: React.FC = () => {
                     </div>
                 }
             />
-            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-                <StatCard title="Active Policies" value={activePoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle="Verified & spendable" onClick={() => navigate('/org/policies')} />
-                <StatCard title="Awaiting Approval" value={pendingPoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle={`${suspendedPoliciesCount} suspended • ${policies.length} total`} onClick={() => navigate('/org/policies')} />
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
+                <StatCard title="Active Policies" value={activePoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle={`${suspendedPoliciesCount} suspended • ${policies.length} total`} onClick={() => navigate('/org/policies')} />
+                <StatCard title="Suspended Policies" value={suspendedPoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle={`${policies.length} total policies`} onClick={() => navigate('/org/policies')} />
                 <StatCard title="Total Users" value={users.length} icon={<Users className="w-5 h-5" />} subtitle={`${users.filter((u) => u.status === 'active').length} active accounts`} onClick={() => navigate('/org/users')} />
                 <StatCard title="Master Treasury Balance" value={formatINR(treasury)} isMoney icon={<Vault className="w-5 h-5" />} onClick={() => navigate('/finance/treasury')} />
             </div>
@@ -953,9 +946,7 @@ export const PoliciesList: React.FC = () => {
     }, []);
 
     const activeCount = React.useMemo(() => policies.filter((p) => p.status === 'active').length, [policies]);
-    const pendingCount = React.useMemo(() => policies.filter((p) => p.status === 'pending_approval').length, [policies]);
     const suspendedCount = React.useMemo(() => policies.filter((p) => p.status === 'suspended').length, [policies]);
-    const rejectedCount = React.useMemo(() => policies.filter((p) => p.status === 'rejected').length, [policies]);
 
     const columns: ColumnDef<Policy>[] = [
         { accessorKey: 'name', header: 'Policy Name', cell: ({ row }) => <span className="font-semibold">{row.original.name}</span> },
@@ -1032,12 +1023,8 @@ export const PoliciesList: React.FC = () => {
                 columns={columns}
                 filterTabs={[
                     { label: `All (${policies.length})`, predicate: () => true },
-                    { label: `Pending (${pendingCount})`, predicate: (p) => p.status === 'pending_approval' },
                     { label: `Active (${activeCount})`, predicate: (p) => p.status === 'active' },
                     { label: `Suspended (${suspendedCount})`, predicate: (p) => p.status === 'suspended' },
-                    ...(rejectedCount > 0
-                        ? [{ label: `Rejected (${rejectedCount})`, predicate: (p: Policy) => p.status === 'rejected' }]
-                        : []),
                 ]}
                 onRowClick={(p) => navigate(`/org/policies/${p.id}`)}
                 exportFilename="policies.csv"
@@ -1215,7 +1202,7 @@ export const PolicyBuilder: React.FC = () => {
         description,
         budgetInr,
         spentInr: 0,
-        status: 'pending_approval',
+        status: 'active',
         suspended: false,
         suspendedAt: null,
         rules,
@@ -1241,8 +1228,8 @@ export const PolicyBuilder: React.FC = () => {
                 rules,
             });
             pushToast({
-                title: 'Policy Submitted for Approval',
-                description: `A different Org Admin or Finance user must verify it before it can fund allocations (hash ${res.data.rulesHash.slice(0, 14)}…).`,
+                title: 'Policy Created',
+                description: `It is active and can fund allocations immediately (hash ${res.data.rulesHash.slice(0, 14)}…).`,
                 variant: 'success',
             });
             navigate(`/org/policies/${res.data.id}`);
@@ -1485,12 +1472,8 @@ export const PolicyBuilder: React.FC = () => {
 export const PolicyDetail: React.FC = () => {
     const { id } = useParams();
     const { policies, users, vendors, referenceData } = useDbStore();
-    const currentUserId = useAuthStore((s) => s.currentUserId);
     const policy = policies.find((p) => p.id === id);
     const [toggling, setToggling] = React.useState(false);
-    const [reviewing, setReviewing] = React.useState(false);
-    const [rejectOpen, setRejectOpen] = React.useState(false);
-    const [rejectReason, setRejectReason] = React.useState('');
     const pushToast = useToastStore((s) => s.pushToast);
 
     React.useEffect(() => {
@@ -1504,7 +1487,6 @@ export const PolicyDetail: React.FC = () => {
         return <EmptyState title="Policy Not Found" description="No policy matches this ID in the database." />;
     }
 
-    const isCreator = policy.createdBy === currentUserId;
     const { mccCatalog, policyValidityPresets, policyTriggerTypes } = referenceData;
     const authorisedEmployees = policy.rules.who.userIds.map((uid) => ({
         id: uid,
@@ -1541,36 +1523,6 @@ export const PolicyDetail: React.FC = () => {
         }
     };
 
-    const handleDecision = async (decision: 'approved' | 'rejected', reason?: string) => {
-        setReviewing(true);
-        try {
-            await approvePolicy(policy.id, { decision, reason });
-            pushToast({
-                title: decision === 'approved' ? 'Policy Verified & Activated' : 'Policy Returned for Revision',
-                description: policy.name,
-                variant: decision === 'approved' ? 'success' : 'info',
-            });
-            setRejectOpen(false);
-            setRejectReason('');
-        } catch (e: any) {
-            pushToast({ title: 'Review Failed', description: e?.message || 'Unable to record decision.', variant: 'error' });
-        } finally {
-            setReviewing(false);
-        }
-    };
-
-    const handleResubmit = async () => {
-        setReviewing(true);
-        try {
-            await submitPolicy(policy.id);
-            pushToast({ title: 'Policy Resubmitted', description: 'Awaiting verification by another Org Admin or Finance user.', variant: 'success' });
-        } catch (e: any) {
-            pushToast({ title: 'Resubmit Failed', description: e?.message || 'Unable to resubmit policy.', variant: 'error' });
-        } finally {
-            setReviewing(false);
-        }
-    };
-
     return (
         <div>
             <PageHeader
@@ -1581,34 +1533,6 @@ export const PolicyDetail: React.FC = () => {
                 action={
                     <div className="flex flex-wrap items-center gap-2">
                         <StatusBadge status={policy.status} />
-                        {policy.status === 'pending_approval' && (
-                            <>
-                                <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    loading={reviewing}
-                                    disabled={isCreator}
-                                    title={isCreator ? 'Maker-Checker: the policy creator cannot approve their own request.' : 'Verify and activate this policy'}
-                                    onClick={() => handleDecision('approved')}
-                                >
-                                    <FileCheck2 className="w-4 h-4" /> Approve & Activate
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="danger"
-                                    disabled={reviewing || isCreator}
-                                    title={isCreator ? 'Maker-Checker: the policy creator cannot review their own request.' : 'Return this policy for revision'}
-                                    onClick={() => setRejectOpen(true)}
-                                >
-                                    Reject
-                                </Button>
-                            </>
-                        )}
-                        {policy.status === 'rejected' && (
-                            <Button size="sm" variant="secondary" loading={reviewing} onClick={handleResubmit}>
-                                Resubmit for Approval
-                            </Button>
-                        )}
                         {(policy.status === 'active' || policy.status === 'suspended') && (
                             <Button
                                 size="sm"
@@ -1622,25 +1546,6 @@ export const PolicyDetail: React.FC = () => {
                     </div>
                 }
             />
-            {policy.status === 'pending_approval' && (
-                <Card className="p-4 mb-5 border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]">
-                    <p className="text-sm font-semibold text-[var(--status-warning-text)]">Awaiting independent verification</p>
-                    <p className="text-xs text-[var(--status-warning-text)] mt-1">
-                        {isCreator
-                            ? 'You created this policy. A different Org Admin or Finance user must approve it before it can fund tagged e₹.'
-                            : 'Review the rules below, then approve to activate it or reject with a reason.'}
-                    </p>
-                </Card>
-            )}
-            {policy.status === 'rejected' && (
-                <Card className="p-4 mb-5 border-[var(--status-danger-border)] bg-[var(--status-danger-bg)]">
-                    <p className="text-sm font-semibold text-[var(--status-danger-text)]">Returned for revision</p>
-                    <p className="text-xs text-[var(--status-danger-text)] mt-1">
-                        {policy.approvalHistory.filter((event) => event.action === 'rejected').slice(-1)[0]?.comment ||
-                            'Review the approval history, update the rules, and resubmit.'}
-                    </p>
-                </Card>
-            )}
             <div className="grid lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7 space-y-5">
                     <Card className="p-5 space-y-5">
@@ -1877,83 +1782,8 @@ export const PolicyDetail: React.FC = () => {
                         </div>
                     </Card>
 
-                    <Card className="p-5 space-y-3">
-                        <div>
-                            <h3 className="text-sm font-bold">Approval History</h3>
-                            <p className="text-xs text-ink-muted mt-0.5">Maker-checker trail for this policy.</p>
-                        </div>
-                        {policy.approvalHistory.length === 0 ? (
-                            <p className="text-xs text-ink-muted">No approval events recorded.</p>
-                        ) : (
-                            <div className="space-y-3">
-                                {policy.approvalHistory.map((event) => (
-                                    <div key={event.id} className="flex gap-3 text-xs">
-                                        <div className="mt-1 h-2 w-2 rounded-full bg-brand-mint shrink-0" />
-                                        <div className="min-w-0 flex-1">
-                                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <span className="font-semibold capitalize text-ink-primary">
-                                                    {event.action === 'approved'
-                                                        ? 'Approved & activated'
-                                                        : event.action === 'rejected'
-                                                          ? 'Rejected'
-                                                          : event.action}
-                                                </span>
-                                                <span className="text-[11px] text-ink-muted">{formatDateTimeIN(event.timestamp)}</span>
-                                            </div>
-                                            <p className="text-ink-secondary mt-0.5">
-                                                {event.actorName} • {event.actorRole.replace(/_/g, ' ')}
-                                            </p>
-                                            {event.comment && <p className="text-ink-muted mt-1">{event.comment}</p>}
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        )}
-                    </Card>
                 </div>
             </div>
-
-            <Modal
-                open={rejectOpen}
-                onClose={() => {
-                    setRejectOpen(false);
-                    setRejectReason('');
-                }}
-                title="Reject Policy Request"
-                subtitle={`${policy.name} will be returned to ${policy.createdByName} for revision.`}
-            >
-                <div className="space-y-4">
-                    <label className="block text-xs font-semibold text-ink-secondary">
-                        Reason for rejection *
-                        <textarea
-                            value={rejectReason}
-                            onChange={(e) => setRejectReason(e.target.value)}
-                            rows={4}
-                            placeholder="Explain which rule, budget, or control needs to change."
-                            className="mt-1.5 w-full rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-sm text-ink-primary focus:outline-none focus:ring-2 focus:ring-brand-blue/40"
-                        />
-                    </label>
-                    <div className="flex justify-end gap-2">
-                        <Button
-                            variant="secondary"
-                            onClick={() => {
-                                setRejectOpen(false);
-                                setRejectReason('');
-                            }}
-                        >
-                            Cancel
-                        </Button>
-                        <Button
-                            variant="danger"
-                            loading={reviewing}
-                            disabled={!rejectReason.trim()}
-                            onClick={() => handleDecision('rejected', rejectReason.trim())}
-                        >
-                            Reject & Return
-                        </Button>
-                    </div>
-                </div>
-            </Modal>
         </div>
     );
 };

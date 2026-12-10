@@ -537,7 +537,7 @@ orgAdminRouter.post('/policies', (req, res, next) => {
     const rulesHash = computeRulesHash(rules, budgetInr);
     const now = new Date().toISOString();
     const id = `pol-${Date.now().toString(36)}`;
-    const status = 'pending_approval';
+    const status = 'active';
 
     db.transaction(() => {
       db.prepare(`
@@ -586,8 +586,8 @@ orgAdminRouter.post('/policies', (req, res, next) => {
 
       notifyRoles(
         db,
-        'Policy Awaiting Approval',
-        `${actor.name} submitted "${name.trim()}" (₹${budgetInr}) for verification.`,
+        'Policy Activated',
+        `${actor.name} created "${name.trim()}" (₹${budgetInr}).`,
         ['org_admin', 'finance'],
         now
       );
@@ -633,50 +633,6 @@ orgAdminRouter.patch('/policies/:id/suspend', (req, res, next) => {
   }
 });
 
-orgAdminRouter.post('/policies/:id/submit', (req, res, next) => {
-  try {
-    const db = getDb();
-    const { id } = req.params;
-
-    const existing = getPolicyById(db, id);
-    if (!existing) throw new HttpError(404, 'Policy not found.');
-    const ctx = resolveAuthContext(db, req);
-    const actor = ctx.user;
-    requireOrgAdminOrFinance(actor);
-    assertSameOrg(actor, existing.orgId, ctx.orgId);
-    if (existing.status === 'active' || existing.status === 'suspended') {
-      throw new HttpError(400, 'Policy is already approved. Suspend it instead of resubmitting.');
-    }
-    if (existing.status === 'pending_approval') {
-      res.json({ data: getPolicyById(db, id) });
-      return;
-    }
-    const now = new Date().toISOString();
-
-    db.transaction(() => {
-      db.prepare(
-        "UPDATE policies SET suspended = 0, status = 'pending_approval', suspended_at = NULL, updated_at = ? WHERE id = ?"
-      ).run(now, id);
-      db.prepare(`
-        INSERT INTO policy_approval_events (id, policy_id, actor_id, actor_name, actor_role, action, comment, timestamp)
-        VALUES (?, ?, ?, ?, ?, 'submitted', ?, ?)
-      `).run(`ah-${Date.now()}`, id, actor.id, actor.name, actor.role, 'Submitted for approval.', now);
-      notifyRoles(
-        db,
-        'Policy Awaiting Approval',
-        `${actor.name} resubmitted "${existing.name}" (₹${existing.budgetInr}) for verification.`,
-        ['org_admin', 'finance'],
-        now
-      );
-      appendAuditLog(db, actor, 'POLICY_SUBMITTED', existing.name);
-    })();
-
-    res.json({ data: getPolicyById(db, id) });
-  } catch (err) {
-    next(err);
-  }
-});
-
 orgAdminRouter.post('/policies/:id/comments', (req, res, next) => {
   try {
     const db = getDb();
@@ -695,62 +651,6 @@ orgAdminRouter.post('/policies/:id/comments', (req, res, next) => {
       INSERT INTO policy_approval_events (id, policy_id, actor_id, actor_name, actor_role, action, comment, timestamp)
       VALUES (?, ?, ?, ?, ?, 'commented', ?, ?)
     `).run(`ah-${Date.now()}`, id, actor.id, actor.name, actor.role, comment.trim(), now);
-
-    res.json({ data: getPolicyById(db, id) });
-  } catch (err) {
-    next(err);
-  }
-});
-
-orgAdminRouter.post('/policies/:id/decision', (req, res, next) => {
-  try {
-    const db = getDb();
-    const { id } = req.params;
-    const { decision, reason } = req.body as {
-      decision?: 'approved' | 'rejected';
-      reason?: string;
-    };
-    if (decision !== 'approved' && decision !== 'rejected') {
-      throw new HttpError(400, 'Decision must be "approved" or "rejected".');
-    }
-
-    const existing = getPolicyById(db, id);
-    if (!existing) throw new HttpError(404, 'Policy not found.');
-    const ctx = resolveAuthContext(db, req);
-    const actor = ctx.user;
-    requireOrgAdminOrFinance(actor);
-    assertSameOrg(actor, existing.orgId, ctx.orgId);
-    if (existing.status !== 'pending_approval') {
-      throw new HttpError(400, 'Policy is not awaiting approval.');
-    }
-
-    if (decision === 'approved' && existing.createdBy === actor.id) {
-      throw new HttpError(403, 'Maker-Checker Violation: Policy creator cannot approve their own policy.');
-    }
-
-    const now = new Date().toISOString();
-    const comment = reason?.trim() || (decision === 'approved' ? 'Approved by Finance.' : 'Returned for revision.');
-    const nextStatus = decision === 'approved' ? 'active' : 'rejected';
-
-    db.transaction(() => {
-      db.prepare('UPDATE policies SET status = ?, suspended = 0, suspended_at = NULL, updated_at = ? WHERE id = ?').run(
-        nextStatus,
-        now,
-        id
-      );
-      db.prepare(`
-        INSERT INTO policy_approval_events (id, policy_id, actor_id, actor_name, actor_role, action, comment, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(`ah-${Date.now()}`, id, actor.id, actor.name, actor.role, decision, comment, now);
-      notifyRoles(
-        db,
-        decision === 'approved' ? 'Policy Approved' : 'Policy Returned for Revision',
-        `${actor.name} ${decision} "${existing.name}".${comment ? ` ${comment}` : ''}`,
-        ['org_admin', 'finance'],
-        now
-      );
-      appendAuditLog(db, actor, decision === 'approved' ? 'POLICY_APPROVED' : 'POLICY_REJECTED', existing.name);
-    })();
 
     res.json({ data: getPolicyById(db, id) });
   } catch (err) {

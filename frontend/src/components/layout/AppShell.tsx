@@ -137,7 +137,18 @@ export const AppShell: React.FC = () => {
     }, [notifOpen]);
 
     const visibleNav = React.useMemo(
-        () => (currentUser ? referenceData.navItems.filter((n) => n.roles.includes(currentUser.role)) : []),
+        () =>
+            currentUser
+                ? referenceData.navItems.filter(
+                      (n) =>
+                          n.roles.includes(currentUser.role) &&
+                          !(
+                              (currentUser.role === 'employee' || currentUser.role === 'org_admin') &&
+                              n.path === '/app/reason-codes'
+                          ) &&
+                          !(currentUser.role === 'org_admin' && n.path === '/app/help')
+                  )
+                : [],
         [currentUser, referenceData.navItems]
     );
 
@@ -376,7 +387,7 @@ export const AppShell: React.FC = () => {
                                     </span>
                                 )}
                             </Link>
-                        ) : (
+                        ) : currentUser.role !== 'employee' && currentUser.role !== 'org_admin' ? (
                             <Link
                                 to="/app/support"
                                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-control bg-white/10 hover:bg-white/20 text-xs font-semibold transition"
@@ -385,16 +396,18 @@ export const AppShell: React.FC = () => {
                                 <LifeBuoy className="w-3.5 h-3.5" />
                                 <span className="hidden sm:inline">Support</span>
                             </Link>
-                        )}
+                        ) : null}
 
-                        <button
-                            type="button"
-                            onClick={() => setShortcutsModalOpen(true)}
-                            aria-label="Keyboard shortcuts"
-                            className="hidden sm:inline-flex p-2 rounded-control bg-white/10 hover:bg-white/20"
-                        >
-                            <Keyboard className="w-4 h-4" />
-                        </button>
+                        {currentUser.role !== 'employee' && currentUser.role !== 'org_admin' && (
+                            <button
+                                type="button"
+                                onClick={() => setShortcutsModalOpen(true)}
+                                aria-label="Keyboard shortcuts"
+                                className="hidden sm:inline-flex p-2 rounded-control bg-white/10 hover:bg-white/20"
+                            >
+                                <Keyboard className="w-4 h-4" />
+                            </button>
+                        )}
 
                         <button
                             type="button"

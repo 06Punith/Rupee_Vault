@@ -9,7 +9,6 @@ import {
     Clock,
     Eye,
     FileText,
-    LifeBuoy,
     Link2,
     MapPin,
     QrCode,
@@ -95,7 +94,6 @@ export const EmployeeDashboard: React.FC = () => {
                 breadcrumbs={['Employee', 'Dashboard']}
                 action={
                     <div className="flex flex-wrap gap-2">
-                        <Link to="/app/support"><Button variant="outline"><LifeBuoy className="w-4 h-4" /> Support</Button></Link>
                         <Link to="/employee/pay"><Button><QrCode className="w-4 h-4" /> Pay with e₹</Button></Link>
                     </div>
                 }
@@ -459,6 +457,130 @@ export const PayWithRules: React.FC = () => {
     const [idemKey, setIdemKey] = React.useState(() => `idem-pay-${Date.now()}`);
     const [loading, setLoading] = React.useState(false);
     const [resultTxn, setResultTxn] = React.useState<Transaction | null>(null);
+    const [scannerOpen, setScannerOpen] = React.useState(false);
+    const [scanError, setScanError] = React.useState<string | null>(null);
+    const [merchantChosen, setMerchantChosen] = React.useState(false);
+    const videoRef = React.useRef<HTMLVideoElement>(null);
+    const streamRef = React.useRef<MediaStream | null>(null);
+
+    const selectMerchant = (m: typeof selectedMerchant) => {
+        setSelectedMerchant(m);
+        setAmountInr(m.suggestedAmount);
+        setLocation(m.location);
+        setIdemKey(`idem-pay-${Date.now()}`);
+        setResultTxn(null);
+        setMerchantChosen(true);
+    };
+
+    const applyScannedValue = (raw: string) => {
+        const normalized = raw.trim();
+        let merchant: typeof selectedMerchant | undefined = demoQrMerchants.find(
+            (m) => normalized.includes(m.id) || normalized.includes(m.merchantName)
+        );
+        if (!merchant) {
+            try {
+                const parsed = JSON.parse(normalized);
+                const name = typeof parsed.merchantName === 'string' ? parsed.merchantName : parsed.name;
+                if (typeof name === 'string' && name.trim()) {
+                    merchant =
+                        demoQrMerchants.find((m) => m.merchantName.toLowerCase() === name.toLowerCase()) || {
+                            id: `scanned-${Date.now()}`,
+                            merchantName: name,
+                            mcc: typeof parsed.mcc === 'string' ? parsed.mcc : '',
+                            location: typeof parsed.location === 'string' ? parsed.location : locationOptions[0] || '',
+                            suggestedAmount: Number(parsed.amount) || 0,
+                        };
+                }
+            } catch {
+                // Not a JSON payload; fall through to the unrecognised message.
+            }
+        }
+        if (!merchant) {
+            setScanError(`Unrecognised QR payload: ${normalized.slice(0, 80)}`);
+            return;
+        }
+        selectMerchant(merchant);
+        setScannerOpen(false);
+    };
+
+    React.useEffect(() => {
+        if (!scannerOpen) return;
+        let cancelled = false;
+        let timer: number | undefined;
+        setScanError(null);
+
+        const start = async () => {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+                if (cancelled) {
+                    stream.getTracks().forEach((t) => t.stop());
+                    return;
+                }
+                streamRef.current = stream;
+                if (videoRef.current) {
+                    videoRef.current.srcObject = stream;
+                    await videoRef.current.play();
+                }
+                const Detector = (window as any).BarcodeDetector;
+                if (!Detector) {
+                    setScanError('Live QR detection is not supported in this browser. Upload a QR image or pick a merchant below.');
+                    return;
+                }
+                const detector = new Detector({ formats: ['qr_code'] });
+                const tick = async () => {
+                    if (cancelled) return;
+                    const video = videoRef.current;
+                    if (video && video.readyState >= 2) {
+                        try {
+                            const codes = await detector.detect(video);
+                            if (codes?.length) {
+                                applyScannedValue(String(codes[0].rawValue));
+                                return;
+                            }
+                        } catch {
+                            // Ignore frame-level detection errors and keep scanning.
+                        }
+                    }
+                    timer = window.setTimeout(tick, 350);
+                };
+                void tick();
+            } catch {
+                if (!cancelled) {
+                    setScanError('Camera unavailable or permission denied. Upload a QR image or pick a merchant below.');
+                }
+            }
+        };
+
+        void start();
+        return () => {
+            cancelled = true;
+            if (timer) window.clearTimeout(timer);
+            streamRef.current?.getTracks().forEach((t) => t.stop());
+            streamRef.current = null;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [scannerOpen]);
+
+    const handleQrImage = async (file?: File) => {
+        if (!file) return;
+        const Detector = (window as any).BarcodeDetector;
+        if (!Detector) {
+            setScanError('QR image decoding is not supported in this browser. Pick a merchant below.');
+            return;
+        }
+        try {
+            const bitmap = await createImageBitmap(file);
+            const codes = await new Detector({ formats: ['qr_code'] }).detect(bitmap);
+            bitmap.close();
+            if (!codes?.length) {
+                setScanError('No QR code found in that image.');
+                return;
+            }
+            applyScannedValue(String(codes[0].rawValue));
+        } catch {
+            setScanError('Could not read that QR image.');
+        }
+    };
 
     React.useEffect(() => {
         if (!activeAlloc && myActiveAllocs[0]) {
@@ -474,15 +596,112 @@ export const PayWithRules: React.FC = () => {
         }
     }, [demoQrMerchants, selectedMerchant.id]);
 
+    const scannerModal = (
+        <Modal
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            title="Scan Merchant QR"
+            subtitle="Point your camera at the merchant's e₹ QR code, upload a QR image, or pick a simulated merchant."
+        >
+            <div className="space-y-4">
+                <div className="relative aspect-video overflow-hidden rounded-card border border-brand-blue/40 bg-slate-950">
+                    <video ref={videoRef} className="h-full w-full object-cover" muted playsInline />
+                    <div className="pointer-events-none absolute inset-8 rounded-card border-2 border-brand-mint/80" />
+                </div>
+                {scanError && (
+                    <p className="text-xs font-medium text-[var(--status-danger-text)]">{scanError}</p>
+                )}
+                <label className="block text-xs font-semibold text-ink-secondary">
+                    Upload QR image
+                    <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                            void handleQrImage(e.target.files?.[0]);
+                            e.target.value = '';
+                        }}
+                        className="mt-1.5 block w-full rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-xs text-ink-primary file:mr-3 file:rounded file:border-0 file:bg-brand-blue file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-white"
+                    />
+                </label>
+                <div>
+                    <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-ink-muted">Simulated merchants</p>
+                    <QRScannerMock
+                        selectedId={selectedMerchant.id}
+                        onSelect={(m) => {
+                            selectMerchant(m);
+                            setScannerOpen(false);
+                        }}
+                    />
+                </div>
+            </div>
+        </Modal>
+    );
+
     if (!activeAlloc) {
         return (
             <div>
                 <PageHeader title="Pay with Programmable e₹" subtitle="No active allocation available." breadcrumbs={['Employee', 'Pay']} />
-                <EmptyState
-                    icon={<QrCode className="w-6 h-6" />}
-                    title="No Active e₹ Tag Available"
-                    description="Request Finance to issue an active tagged allocation before paying at a merchant QR."
-                />
+                <Card className="w-full p-5 space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <p className="text-sm font-semibold text-ink-primary">Scan a merchant QR</p>
+                            <p className="text-xs text-ink-muted">Open the camera and scan an e₹ QR to start a payment.</p>
+                        </div>
+                        <Button variant="secondary" onClick={() => setScannerOpen(true)}>
+                            <QrCode className="w-4 h-4" /> Scan QR
+                        </Button>
+                    </div>
+
+                    {merchantChosen ? (
+                        <div className="rounded-card border border-brand-blue/40 bg-surface p-4 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <p className="text-sm font-bold text-ink-primary">{selectedMerchant.merchantName}</p>
+                                    <p className="text-xs text-ink-muted">
+                                        MCC {selectedMerchant.mcc || '—'} • {location || selectedMerchant.location}
+                                    </p>
+                                </div>
+                                <span className="rounded-full bg-brand-mint/20 px-2.5 py-1 text-[11px] font-semibold text-ink-primary">
+                                    QR scanned
+                                </span>
+                            </div>
+                            <div className="grid sm:grid-cols-2 gap-3">
+                                <Input
+                                    label="Amount (₹ Test Money)"
+                                    type="number"
+                                    value={amountInr || ''}
+                                    onChange={(e) => setAmountInr(Number(e.target.value))}
+                                />
+                                <Select label="Terminal Location" value={location} onChange={(e) => setLocation(e.target.value)}>
+                                    {locationOptions.filter((l) => l !== 'Pan-India').map((l) => (
+                                        <option key={l} value={l}>{l}</option>
+                                    ))}
+                                    {geofenceTestLocations.map((l) => (
+                                        <option key={l} value={l}>{l} (Outside Geofence Test)</option>
+                                    ))}
+                                </Select>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <Button disabled title="Request an active e₹ tag from Finance to pay">
+                                    Pay with e₹
+                                </Button>
+                                <Link to="/employee/wallet">
+                                    <Button variant="secondary">Request e₹ Tag</Button>
+                                </Link>
+                            </div>
+                            <p className="text-xs text-[var(--status-warning-text)]">
+                                No active e₹ tag is available yet. Ask Finance to issue one, then return here to complete the payment.
+                            </p>
+                        </div>
+                    ) : (
+                        <EmptyState
+                            icon={<QrCode className="w-6 h-6" />}
+                            title="No Active e₹ Tag Available"
+                            description="Scan a merchant QR to see the payment option, then request Finance to issue an active tagged allocation."
+                        />
+                    )}
+                </Card>
+                {scannerModal}
             </div>
         );
     }
@@ -542,16 +761,14 @@ export const PayWithRules: React.FC = () => {
                         ))}
                     </Select>
                 )}
-                <QRScannerMock
-                    selectedId={selectedMerchant.id}
-                    onSelect={(m) => {
-                        setSelectedMerchant(m);
-                        setAmountInr(m.suggestedAmount);
-                        setLocation(m.location);
-                        setIdemKey(`idem-pay-${Date.now()}`);
-                        setResultTxn(null);
-                    }}
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-ink-muted">Choose a merchant QR or scan it with your camera.</p>
+                    <Button variant="secondary" onClick={() => setScannerOpen(true)}>
+                        <QrCode className="w-4 h-4" /> Scan QR
+                    </Button>
+                </div>
+
+                <QRScannerMock selectedId={selectedMerchant.id} onSelect={selectMerchant} />
 
                 <div className="grid sm:grid-cols-2 gap-3">
                     <Input label="Amount (₹ Test Money)" type="number" value={amountInr || ''} onChange={(e) => setAmountInr(Number(e.target.value))} />
@@ -576,6 +793,8 @@ export const PayWithRules: React.FC = () => {
                     )}
                 </div>
             </Card>
+
+            {scannerModal}
         </div>
     );
 };
