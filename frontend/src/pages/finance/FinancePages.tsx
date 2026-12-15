@@ -2,7 +2,7 @@ import React from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ColumnDef } from '@tanstack/react-table';
 import { ArrowUpRight, CheckCircle2, FileText, IndianRupee, Landmark, Lock, MessageSquareWarning, Plus, RefreshCw, Search, Store, Tags, Trash2, Users, Vault } from 'lucide-react';
-import { Allocation, CompanyBill, ExpenseReceipt, Vendor, Wallet } from '@/types';
+import { Allocation, CompanyBill, EscrowDocument, EscrowRefund, EscrowReleaseRequest, ExpenseReceipt, Vendor, Wallet } from '@/types';
 import {
     clawbackAllocation,
     createAllocation,
@@ -22,8 +22,18 @@ import {
     fetchVendorById,
     fetchVendors,
     fetchWallets,
+    approveEscrowRefundRequest,
+    decideEscrowRelease,
+    executeEscrowRefundRequest,
+    executeEscrowRelease,
+    fetchEscrowDocuments,
+    fetchEscrowRefunds,
+    fetchEscrowReleaseRequests,
     freezeEscrowDispute,
+    fundEscrowAgreement,
     payCompanyBill,
+    requestEscrowRefund,
+    uploadEscrowDocument,
     resolveEscrowDispute,
     verifyMilestone,
     verifyTreasuryTopup,
@@ -37,10 +47,18 @@ import { PageHeader } from '@/components/layout/AppShell';
 import { Button, Card, Input, Modal, Select } from '@/components/ui/Primitives';
 import { ConfirmDialog, EmptyState, StatCard, StatusBadge } from '@/components/shared/SharedComponents';
 import { DataTable } from '@/components/shared/DataTable';
+import { OrgKybSetupModal } from '@/components/shared/OrgKybSetupModal';
 import { CategoryBarChart, SpendAreaChart } from '@/components/charts/Charts';
 
 export const FinanceDashboard: React.FC = () => {
-    const { wallets, allocations, transactions, policies, escrows, settings, referenceData } = useDbStore();
+    const { wallets, allocations, transactions, policies, escrows, settings, referenceData, orgs } = useDbStore();
+    const activeOrgId = useAuthStore((s) => s.activeOrgId);
+    const activeOrg = orgs.find((o) => o.id === activeOrgId);
+    const needsKyb =
+        !activeOrg ||
+        activeOrg.kybStatus !== 'verified' ||
+        !wallets.some((w) => w.walletType === 'ORG_POOL' && !w.frozen);
+    const [kybOpen, setKybOpen] = React.useState(false);
 
     React.useEffect(() => {
         void fetchWallets();
@@ -77,6 +95,18 @@ export const FinanceDashboard: React.FC = () => {
                     </div>
                 }
             />
+            {needsKyb && (
+                <Card className="mb-5 border-brand-blue/40 bg-brand-blue/5 p-4">
+                    <p className="text-sm font-bold text-ink-primary">KYB &amp; Treasury wallet setup required</p>
+                    <p className="mt-1 text-xs text-ink-secondary">
+                        Treasury, allocations and top-ups are locked until organisation KYB, bank account and the
+                        PIN-protected Master Treasury wallet are configured.
+                    </p>
+                    <Button className="mt-3" size="sm" onClick={() => setKybOpen(true)}>
+                        Complete KYB &amp; Add Bank Account
+                    </Button>
+                </Card>
+            )}
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
                 <StatCard title="Master Treasury Balance" value={formatINR(treasury)} isMoney icon={<Vault className="w-5 h-5" />} />
                 <StatCard title="Active Allocated e₹" value={formatINR(allocated)} isMoney icon={<Tags className="w-5 h-5" />} subtitle={`Expiring within ${thresholdDays}d: ${expiringSoon} tag(s)`} />
@@ -94,6 +124,7 @@ export const FinanceDashboard: React.FC = () => {
                     <CategoryBarChart data={declineData} />
                 </Card>
             </div>
+            <OrgKybSetupModal open={kybOpen} onClose={() => setKybOpen(false)} />
         </div>
     );
 };
@@ -274,8 +305,14 @@ export const ExpenseReportsPage: React.FC = () => {
 };
 
 export const TreasuryWallets: React.FC = () => {
-    const { wallets, users, settings } = useDbStore();
+    const { wallets, users, settings, orgs } = useDbStore();
     const { activeOrgId, currentUserId } = useAuthStore();
+    const activeOrg = orgs.find((o) => o.id === activeOrgId);
+    const needsKyb =
+        !activeOrg ||
+        activeOrg.kybStatus !== 'verified' ||
+        !wallets.some((w) => w.walletType === 'ORG_POOL' && !w.frozen);
+    const [kybOpen, setKybOpen] = React.useState(false);
     const pushToast = useToastStore((s) => s.pushToast);
     const [topupOpen, setTopupOpen] = React.useState(false);
     const [topupAmt, setTopupAmt] = React.useState(0);
@@ -432,8 +469,28 @@ export const TreasuryWallets: React.FC = () => {
             <PageHeader
                 title="Treasury & e₹ Wallets"
                 breadcrumbs={['Finance', 'Treasury']}
-                action={<Button onClick={() => { setTopupAmt(0); setTopupOpen(true); }}><Plus className="w-4 h-4" /> Test Top-Up</Button>}
+                action={
+                    <div className="flex flex-wrap gap-2">
+                        {needsKyb && (
+                            <Button onClick={() => setKybOpen(true)}>
+                                <Vault className="w-4 h-4" /> Complete KYB &amp; Add Bank Account
+                            </Button>
+                        )}
+                        <Button disabled={needsKyb} onClick={() => { setTopupAmt(0); setTopupOpen(true); }}>
+                            <Plus className="w-4 h-4" /> Test Top-Up
+                        </Button>
+                    </div>
+                }
             />
+            {needsKyb && (
+                <Card className="border-brand-blue/40 bg-brand-blue/5 p-4">
+                    <p className="text-sm font-bold text-ink-primary">Treasury is not configured</p>
+                    <p className="mt-1 text-xs text-ink-secondary">
+                        No ORG_POOL wallet is active for this organisation. Complete KYB and bank account setup to
+                        create the PIN-protected Master Treasury wallet at ₹0.
+                    </p>
+                </Card>
+            )}
 
             {/* Top Summary Strip */}
             <div className="grid sm:grid-cols-3 gap-4">
@@ -632,6 +689,7 @@ export const TreasuryWallets: React.FC = () => {
                     </div>
                 </div>
             </Modal>
+            <OrgKybSetupModal open={kybOpen} onClose={() => setKybOpen(false)} />
         </div>
     );
 };
@@ -640,8 +698,13 @@ export const AllocationsPage: React.FC = () => {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const preselectedWalletId = searchParams.get('walletId') || '';
-    const { allocations, policies, wallets, settings } = useDbStore();
+    const { allocations, policies, wallets, settings, orgs, users } = useDbStore();
     const activeOrgId = useAuthStore((s) => s.activeOrgId);
+    const activeOrg = orgs.find((o) => o.id === activeOrgId);
+    const needsKyb =
+        !activeOrg ||
+        activeOrg.kybStatus !== 'verified' ||
+        !wallets.some((w) => w.walletType === 'ORG_POOL' && !w.frozen);
     const pushToast = useToastStore((s) => s.pushToast);
 
     React.useEffect(() => {
@@ -662,12 +725,13 @@ export const AllocationsPage: React.FC = () => {
         : 0;
     const [policyId, setPolicyId] = React.useState(activePolicies[0]?.id || '');
     const selectedPolicy = activePolicies.find((p) => p.id === policyId);
-    const policyEmployeeWallets = React.useMemo(() => {
+    const policyEmployees = React.useMemo(() => {
         const allowedIds = selectedPolicy?.rules.who.userIds || [];
-        if (allowedIds.length === 0) return employeeWallets;
-        return employeeWallets.filter((w) => allowedIds.includes(w.ownerId));
-    }, [employeeWallets, selectedPolicy]);
-    const [walletId, setWalletId] = React.useState(preselectedWalletId || policyEmployeeWallets[0]?.id || '');
+        return users.filter(
+            (u) => u.role === 'employee' && (allowedIds.length === 0 || allowedIds.includes(u.id))
+        );
+    }, [users, selectedPolicy]);
+    const [employeeId, setEmployeeId] = React.useState(preselectedWalletId || policyEmployees[0]?.id || '');
     const [amountInr, setAmountInr] = React.useState(0);
 
     React.useEffect(() => {
@@ -680,8 +744,8 @@ export const AllocationsPage: React.FC = () => {
                 if (matchingPolicy) {
                     setPolicyId(matchingPolicy.id);
                 }
+                setEmployeeId(targetWallet.ownerId);
             }
-            setWalletId(preselectedWalletId);
             setIssueOpen(true);
             setSearchParams({}, { replace: true });
         }
@@ -694,10 +758,10 @@ export const AllocationsPage: React.FC = () => {
     }, [activePolicies, policyId]);
 
     React.useEffect(() => {
-        if (!policyEmployeeWallets.some((w) => w.id === walletId)) {
-            setWalletId(policyEmployeeWallets[0]?.id || '');
+        if (!policyEmployees.some((u) => u.id === employeeId)) {
+            setEmployeeId(policyEmployees[0]?.id || '');
         }
-    }, [policyEmployeeWallets, walletId]);
+    }, [policyEmployees, employeeId]);
 
     const columns: ColumnDef<Allocation>[] = [
         { accessorKey: 'policyName', header: 'Policy', cell: ({ row }) => <span className="font-semibold">{row.original.policyName}</span> },
@@ -713,8 +777,17 @@ export const AllocationsPage: React.FC = () => {
             <PageHeader
                 title="Tagged e₹ Allocations"
                 breadcrumbs={['Finance', 'Allocations']}
-                action={<Button onClick={() => setIssueOpen(true)}><Plus className="w-4 h-4" /> Issue Tagged Funds</Button>}
+                action={
+                    <Button disabled={needsKyb} title={needsKyb ? 'Complete KYB and Treasury setup first' : undefined} onClick={() => setIssueOpen(true)}>
+                        <Plus className="w-4 h-4" /> Issue Tagged Funds
+                    </Button>
+                }
             />
+            {needsKyb && (
+                <Card className="mb-4 border-brand-blue/40 bg-brand-blue/5 p-4 text-xs text-ink-secondary">
+                    Complete organisation KYB, bank account and Master Treasury wallet setup before issuing allocations.
+                </Card>
+            )}
             <DataTable data={allocations} columns={columns} onRowClick={(a) => navigate(`/finance/allocations/${a.id}`)} exportFilename="allocations.csv" />
 
             <Modal
@@ -738,35 +811,17 @@ export const AllocationsPage: React.FC = () => {
                             ))
                         )}
                     </Select>
-                    {policyEmployeeWallets.length === 1 ? (
-                        <div className="p-3 rounded-control bg-surface-subtle border border-line-subtle text-xs space-y-0.5">
-                            <p className="text-[11px] font-medium text-ink-secondary">
-                                Target Employee Wallet (from Policy WHO rule)
-                            </p>
-                            <p className="font-semibold text-ink-primary">
-                                {policyEmployeeWallets[0].ownerName} • <span className="font-mono">{policyEmployeeWallets[0].id}</span>{' '}
-                                ({policyEmployeeWallets[0].rail} •{' '}
-                                {formatINR(
-                                    policyEmployeeWallets[0].balancePaise !== undefined
-                                        ? policyEmployeeWallets[0].balancePaise / 100
-                                        : policyEmployeeWallets[0].balanceInr
-                                )}
-                                )
-                            </p>
-                        </div>
-                    ) : (
-                        <Select label="Target Employee Wallet (from Policy WHO)" value={walletId} onChange={(e) => setWalletId(e.target.value)}>
-                            {policyEmployeeWallets.length === 0 ? (
-                                <option value="">No matching employee wallets for this policy</option>
-                            ) : (
-                                policyEmployeeWallets.map((w) => (
-                                    <option key={w.id} value={w.id}>
-                                        {w.ownerName} • {w.id} ({w.rail} • {formatINR(w.balancePaise !== undefined ? w.balancePaise / 100 : w.balanceInr)})
-                                    </option>
-                                ))
-                            )}
-                        </Select>
-                    )}
+                    <Select label="Target Employee (from Policy WHO)" value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
+                        {policyEmployees.length === 0 ? (
+                            <option value="">No matching employees for this policy</option>
+                        ) : (
+                            policyEmployees.map((u) => (
+                                <option key={u.id} value={u.id}>
+                                    {u.name} • {u.id} • {u.kycStatus === 'verified' ? 'KYC Verified' : 'Pending KYC (funds held)'}
+                                </option>
+                            ))
+                        )}
+                    </Select>
                     <Input label="Amount (₹ Test Money)" type="number" min={1} value={amountInr || ''} onChange={(e) => setAmountInr(Number(e.target.value))} placeholder="Enter allocation amount" />
                     <div className="flex justify-end gap-2 pt-2">
                         <Button variant="secondary" onClick={() => setIssueOpen(false)} disabled={issuing}>Cancel</Button>
@@ -777,8 +832,8 @@ export const AllocationsPage: React.FC = () => {
                                     pushToast({ title: 'Policy Required', description: 'Create an active policy first.', variant: 'error' });
                                     return;
                                 }
-                                if (!walletId) {
-                                    pushToast({ title: 'Target Wallet Required', description: 'Invite an employee first to create their wallet.', variant: 'error' });
+                                if (!employeeId) {
+                                    pushToast({ title: 'Target Employee Required', description: 'Select an employee from the policy WHO list.', variant: 'error' });
                                     return;
                                 }
                                 if (!Number.isFinite(amountInr) || amountInr <= 0) {
@@ -790,8 +845,16 @@ export const AllocationsPage: React.FC = () => {
                                     addDaysIso(settings.defaultAllocationValidityDays || 30);
                                 setIssuing(true);
                                 try {
-                                    await createAllocation({ orgId: activeOrgId, policyId, walletId, amountInr, expiresAt: resolvedExpiresAt });
-                                    pushToast({ title: 'Tagged Funds Issued', description: `${formatINR(amountInr)} deducted from Treasury and credited to employee wallet.`, variant: 'success' });
+                                    await createAllocation({ orgId: activeOrgId, policyId, employeeId, amountInr, expiresAt: resolvedExpiresAt });
+                                    const target = policyEmployees.find((u) => u.id === employeeId);
+                                    pushToast({
+                                        title: 'Tagged Funds Issued',
+                                        description:
+                                            target?.kycStatus === 'verified'
+                                                ? `${formatINR(amountInr)} deducted from Treasury and credited to ${target.name}'s wallet.`
+                                                : `${formatINR(amountInr)} deducted from Treasury and held for ${target?.name || 'the employee'} until KYC is completed.`,
+                                        variant: 'success',
+                                    });
                                     setAmountInr(0);
                                     setIssueOpen(false);
                                 } catch (e: any) {
@@ -840,7 +903,10 @@ export const AllocationDetail: React.FC = () => {
             />
             <div className="grid sm:grid-cols-3 gap-4">
                 <StatCard title="Amount Remaining" value={formatINR(alloc.remainingInr)} isMoney icon={<Tags className="w-5 h-5" />} />
+                <StatCard title="Spent" value={formatINR(alloc.spentInr || 0)} isMoney icon={<IndianRupee className="w-5 h-5" />} subtitle={`Reserved ${formatINR(alloc.reservedInr || 0)}`} />
+                <StatCard title="Refunded" value={formatINR(alloc.refundedInr || 0)} isMoney icon={<RefreshCw className="w-5 h-5" />} subtitle={alloc.refundStatus || 'PENDING'} />
                 <StatCard title="Auto-Refund Status" value={alloc.autoRefundScheduled ? 'Scheduled on Expiry' : 'Completed'} icon={<RefreshCw className="w-5 h-5" />} subtitle={`Expires ${formatDateIN(alloc.expiresAt)}`} />
+                <StatCard title="Original Treasury" value={alloc.treasuryWalletId || 'Unassigned'} icon={<Vault className="w-5 h-5" />} subtitle="Refund destination" />
                 <StatCard title="Rules Hash" value={`${alloc.rulesHash.slice(0, 12)}…`} icon={<Lock className="w-5 h-5" />} subtitle={`Status: ${alloc.status}`} />
             </div>
 
@@ -849,11 +915,18 @@ export const AllocationDetail: React.FC = () => {
                 onClose={() => setConfirmOpen(false)}
                 danger
                 title="Confirm Manual Clawback"
-                description={`Return remaining ${formatINR(alloc.remainingInr)} from ${alloc.assigneeName} back to Master Treasury?`}
+                description={`Return remaining ${formatINR(alloc.remainingInr)} from ${alloc.assigneeName} back to original Treasury wallet ${alloc.treasuryWalletId || '(unassigned)'}?`}
                 onConfirm={async () => {
                     try {
                         const res = await clawbackAllocation(alloc.id);
-                        pushToast({ title: 'Clawback Complete', description: `${formatINR(res.data.clawedBackInr)} returned to Treasury.`, variant: 'success' });
+                        const ok = res.data.status === 'COMPLETED' || res.data.status === 'ZERO_BALANCE';
+                        pushToast({
+                            title: ok ? 'Clawback Complete' : 'Clawback Not Completed',
+                            description:
+                                res.data.message ||
+                                `${formatINR(res.data.clawedBackInr)} returned to the original Treasury wallet.`,
+                            variant: ok ? 'success' : 'error',
+                        });
                     } catch (e: any) {
                         pushToast({ title: 'Clawback Failed', description: e?.message || 'Unable to claw back funds.', variant: 'error' });
                     } finally {
@@ -1096,6 +1169,11 @@ export const EscrowsPage: React.FC = () => {
     const [statusFilter, setStatusFilter] = React.useState<'all' | 'locked' | 'partially_released' | 'released' | 'disputed'>('all');
 
     const [title, setTitle] = React.useState('');
+    const [description, setDescription] = React.useState('');
+    const [projectDetails, setProjectDetails] = React.useState('');
+    const [startDate, setStartDate] = React.useState('');
+    const [completionDate, setCompletionDate] = React.useState('');
+    const [depositDeadline, setDepositDeadline] = React.useState('');
     const [vendorId, setVendorId] = React.useState(vendors[0]?.id || '');
     const [escrowExpiryDate, setEscrowExpiryDate] = React.useState(defaultExpiryStr);
     const [milestones, setMilestones] = React.useState<Array<{ title: string; amountInr: number; dueDate: string }>>([
@@ -1135,6 +1213,11 @@ export const EscrowsPage: React.FC = () => {
 
     const resetCreateForm = () => {
         setTitle('');
+        setDescription('');
+        setProjectDetails('');
+        setStartDate('');
+        setCompletionDate('');
+        setDepositDeadline('');
         setVendorId(vendors[0]?.id || '');
         setEscrowExpiryDate(addDaysIso(settings.defaultEscrowExpiryDays || 60).slice(0, 10));
         setMilestones([{ title: '', amountInr: 0, dueDate: addDaysIso(settings.defaultMilestoneDueDays || 30).slice(0, 10) }]);
@@ -1155,7 +1238,7 @@ export const EscrowsPage: React.FC = () => {
         setMilestones((prev) => prev.map((m, i) => (i === idx ? { ...m, ...patch } : m)));
     };
 
-    const handleCreateEscrow = async () => {
+    const handleCreateEscrow = async (draft = false) => {
         if (creating) return;
         if (!title.trim()) {
             pushToast({ title: 'Escrow Title Required', description: 'Enter a contract title.', variant: 'error' });
@@ -1199,15 +1282,6 @@ export const EscrowsPage: React.FC = () => {
             }
         }
 
-        if (exceedsTreasury) {
-            pushToast({
-                title: 'Insufficient Master Treasury',
-                description: `Total ${formatINR(totalDraftAmount)} exceeds available treasury (${formatINR(treasuryBalanceInr)}).`,
-                variant: 'error',
-            });
-            return;
-        }
-
         setCreating(true);
         try {
             await createEscrow({
@@ -1215,6 +1289,12 @@ export const EscrowsPage: React.FC = () => {
                 title: title.trim(),
                 vendorId,
                 expiryDate: new Date(escrowExpiryDate).toISOString(),
+                description: description.trim(),
+                projectDetails: projectDetails.trim(),
+                startDate: startDate ? new Date(startDate).toISOString() : undefined,
+                completionDate: completionDate ? new Date(completionDate).toISOString() : undefined,
+                depositDeadline: depositDeadline ? new Date(depositDeadline).toISOString() : undefined,
+                draft,
                 milestones: milestones.map((m) => ({
                     title: m.title.trim(),
                     amountInr: m.amountInr,
@@ -1222,14 +1302,16 @@ export const EscrowsPage: React.FC = () => {
                 })),
             });
             pushToast({
-                title: 'Escrow Locked',
-                description: `${formatINR(totalDraftAmount)} across ${milestones.length} milestone(s) locked in Escrow Vault.`,
+                title: draft ? 'Agreement Saved as Draft' : 'Agreement Submitted to Vendor',
+                description: draft
+                    ? 'Edit and submit it when the terms are final.'
+                    : `${formatINR(totalDraftAmount)} across ${milestones.length} milestone(s). Funding happens after vendor acceptance.`,
                 variant: 'success',
             });
             resetCreateForm();
             setCreateOpen(false);
         } catch (e: any) {
-            pushToast({ title: 'Escrow Error', description: e?.message || 'Unable to lock escrow.', variant: 'error' });
+            pushToast({ title: 'Escrow Error', description: e?.message || 'Unable to create escrow agreement.', variant: 'error' });
         } finally {
             setCreating(false);
         }
@@ -1368,7 +1450,6 @@ export const EscrowsPage: React.FC = () => {
                     if (!creating) setCreateOpen(false);
                 }}
                 title="Create Milestone Escrow"
-                subtitle="Lock programmable e₹ against deliverable milestones with GRN/GST release triggers."
                 maxWidth="max-w-2xl"
             >
                 <div className="space-y-4">
@@ -1397,6 +1478,27 @@ export const EscrowsPage: React.FC = () => {
                         </Select>
                     </div>
 
+                    <label className="block text-xs font-semibold text-ink-secondary">
+                        Agreement Description
+                        <textarea
+                            value={description}
+                            onChange={(e) => setDescription(e.target.value)}
+                            rows={2}
+                            className="mt-1.5 w-full rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-sm text-ink-primary focus:outline-none focus:ring-2 focus:ring-brand-blue/40"
+                            placeholder="Scope of the agreement, deliverables and commercial terms."
+                        />
+                    </label>
+                    <Input
+                        label="Project Details"
+                        value={projectDetails}
+                        onChange={(e) => setProjectDetails(e.target.value)}
+                        placeholder="Project, site or engagement reference"
+                    />
+                    <div className="grid sm:grid-cols-3 gap-3">
+                        <Input label="Start Date" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                        <Input label="Expected Completion" type="date" value={completionDate} onChange={(e) => setCompletionDate(e.target.value)} />
+                        <Input label="Deposit Deadline" type="date" value={depositDeadline} onChange={(e) => setDepositDeadline(e.target.value)} />
+                    </div>
                     <Input
                         label="Escrow Expiry Date *"
                         type="date"
@@ -1472,7 +1574,7 @@ export const EscrowsPage: React.FC = () => {
                         </div>
                         {exceedsTreasury && (
                             <p className="font-semibold pt-1">
-                                Exceeds available Master Treasury balance ({formatINR(treasuryBalanceInr)}).
+                                Treasury currently holds {formatINR(treasuryBalanceInr)}. Balance is validated when Finance funds the accepted agreement.
                             </p>
                         )}
                     </div>
@@ -1481,8 +1583,11 @@ export const EscrowsPage: React.FC = () => {
                         <Button variant="secondary" onClick={() => setCreateOpen(false)} disabled={creating}>
                             Cancel
                         </Button>
-                        <Button loading={creating} disabled={creating || exceedsTreasury} onClick={() => void handleCreateEscrow()}>
-                            Lock e₹ in Escrow
+                        <Button variant="secondary" loading={creating} disabled={creating} onClick={() => void handleCreateEscrow(true)}>
+                            Save Draft
+                        </Button>
+                        <Button loading={creating} disabled={creating} onClick={() => void handleCreateEscrow(false)}>
+                            Submit Agreement to Vendor
                         </Button>
                     </div>
                 </div>
@@ -1496,10 +1601,31 @@ export const EscrowDetail: React.FC = () => {
     const escrow = useDbStore((s) => s.escrows.find((e) => e.id === id));
     const pushToast = useToastStore((s) => s.pushToast);
     const [verifyMsId, setVerifyMsId] = React.useState<string | null>(null);
+    const [releaseRequests, setReleaseRequests] = React.useState<EscrowReleaseRequest[]>([]);
+    const [refunds, setRefunds] = React.useState<EscrowRefund[]>([]);
+    const [documents, setDocuments] = React.useState<EscrowDocument[]>([]);
+    const [refundAmount, setRefundAmount] = React.useState(0);
+    const [refundReason, setRefundReason] = React.useState('');
+    const [docCategory, setDocCategory] = React.useState('SIGNED_AGREEMENT');
+    const [uploadingDoc, setUploadingDoc] = React.useState(false);
+
+    const loadWorkflow = React.useCallback(async () => {
+        if (!id) return;
+        const [rr, rf, docs] = await Promise.all([
+            fetchEscrowReleaseRequests(id).catch(() => ({ data: [] })),
+            fetchEscrowRefunds(id).catch(() => ({ data: [] })),
+            fetchEscrowDocuments(id).catch(() => ({ data: [] })),
+        ]);
+        setReleaseRequests(rr.data);
+        setRefunds(rf.data);
+        setDocuments(docs.data);
+    }, [id]);
 
     React.useEffect(() => {
-        if (id) void fetchEscrowById(id);
-    }, [id]);
+        if (!id) return;
+        void fetchEscrowById(id);
+        void loadWorkflow();
+    }, [id, loadWorkflow]);
 
     if (!escrow) {
         return <EmptyState title="Escrow Not Found" description="No escrow contract matches this ID in the database." />;
@@ -1521,6 +1647,21 @@ export const EscrowDetail: React.FC = () => {
                         <Link to={`/finance/vendors/${escrow.vendorId}`}>
                             <Button size="sm" variant="outline">View Vendor</Button>
                         </Link>
+                        {(escrow.lifecycleStatus === 'AWAITING_DEPOSIT' || escrow.lifecycleStatus === 'ACCEPTED') && (
+                            <Button
+                                size="sm"
+                                onClick={async () => {
+                                    try {
+                                        await fundEscrowAgreement(escrow.id, 'SIMULATED');
+                                        pushToast({ title: 'Escrow Funded', description: 'Simulated Treasury deposit posted.', variant: 'success' });
+                                    } catch (e: any) {
+                                        pushToast({ title: 'Funding Failed', description: e?.message || 'Unable to fund escrow.', variant: 'error' });
+                                    }
+                                }}
+                            >
+                                Fund Escrow (Simulated)
+                            </Button>
+                        )}
                         <StatusBadge status={escrow.status} />
                         {escrow.status !== 'disputed' ? (
                             <Button
@@ -1630,6 +1771,236 @@ export const EscrowDetail: React.FC = () => {
                 </Card>
             )}
 
+            <div className="grid lg:grid-cols-2 gap-6">
+                <Card className="p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-bold">Release Requests</h3>
+                        <Button size="sm" variant="ghost" onClick={() => void loadWorkflow()}>
+                            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                        </Button>
+                    </div>
+                    {releaseRequests.length === 0 ? (
+                        <p className="text-xs text-ink-muted">No release requests yet.</p>
+                    ) : (
+                        releaseRequests.map((r) => (
+                            <div key={r.id} className="rounded-control border border-line-subtle bg-surface-subtle p-3 text-xs space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-semibold">{formatINR(r.amountInr)}</span>
+                                    <span className="rounded-full border border-line-strong px-2 py-0.5 text-[10px] font-bold">
+                                        {r.status.replace(/_/g, ' ')}
+                                    </span>
+                                </div>
+                                <p className="text-ink-muted">
+                                    Requested by {r.requestedByName} • Maker {r.makerId}
+                                    {r.checkerName ? ` • Checker ${r.checkerName}` : ''}
+                                </p>
+                                {r.rejectionReason && <p className="text-[var(--status-danger-text)]">{r.rejectionReason}</p>}
+                                <div className="flex flex-wrap gap-2">
+                                    {r.status === 'PENDING_APPROVAL' && (
+                                        <>
+                                            <Button
+                                                size="sm"
+                                                onClick={async () => {
+                                                    try {
+                                                        await decideEscrowRelease(r.id, 'APPROVED');
+                                                        pushToast({ title: 'Release Approved', variant: 'success' });
+                                                        await loadWorkflow();
+                                                    } catch (e: any) {
+                                                        pushToast({ title: 'Approval Failed', description: e?.message, variant: 'error' });
+                                                    }
+                                                }}
+                                            >
+                                                Approve
+                                            </Button>
+                                            <Button
+                                                size="sm"
+                                                variant="danger"
+                                                onClick={async () => {
+                                                    const reason = window.prompt('Rejection reason');
+                                                    if (!reason?.trim()) return;
+                                                    try {
+                                                        await decideEscrowRelease(r.id, 'REJECTED', reason.trim());
+                                                        pushToast({ title: 'Release Rejected', variant: 'info' });
+                                                        await loadWorkflow();
+                                                    } catch (e: any) {
+                                                        pushToast({ title: 'Rejection Failed', description: e?.message, variant: 'error' });
+                                                    }
+                                                }}
+                                            >
+                                                Reject
+                                            </Button>
+                                        </>
+                                    )}
+                                    {r.status === 'APPROVED' && (
+                                        <Button
+                                            size="sm"
+                                            onClick={async () => {
+                                                try {
+                                                    const res = await executeEscrowRelease(r.id);
+                                                    pushToast({ title: 'Escrow Released', description: `${formatINR(res.data.releasedInr)} paid to vendor.`, variant: 'success' });
+                                                    await loadWorkflow();
+                                                } catch (e: any) {
+                                                    pushToast({ title: 'Release Failed', description: e?.message, variant: 'error' });
+                                                }
+                                            }}
+                                        >
+                                            Execute Release
+                                        </Button>
+                                    )}
+                                </div>
+                            </div>
+                        ))
+                    )}
+                </Card>
+
+                <Card className="p-5 space-y-3">
+                    <h3 className="text-sm font-bold">Escrow Refunds</h3>
+                    <div className="grid sm:grid-cols-2 gap-2">
+                        <Input
+                            label="Refund Amount (₹)"
+                            type="number"
+                            value={refundAmount || ''}
+                            onChange={(e) => setRefundAmount(Number(e.target.value))}
+                        />
+                        <Input
+                            label="Refund Reason"
+                            value={refundReason}
+                            onChange={(e) => setRefundReason(e.target.value)}
+                            placeholder="Unused balance / cancellation"
+                        />
+                    </div>
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={refundAmount <= 0 || !refundReason.trim()}
+                        onClick={async () => {
+                            try {
+                                await requestEscrowRefund(escrow.id, refundAmount, refundReason.trim());
+                                pushToast({ title: 'Refund Requested', description: 'A different Finance user must approve it.', variant: 'success' });
+                                setRefundAmount(0);
+                                setRefundReason('');
+                                await loadWorkflow();
+                            } catch (e: any) {
+                                pushToast({ title: 'Refund Request Failed', description: e?.message, variant: 'error' });
+                            }
+                        }}
+                    >
+                        Request Refund
+                    </Button>
+                    {refunds.length === 0 ? (
+                        <p className="text-xs text-ink-muted">No refund requests yet.</p>
+                    ) : (
+                        refunds.map((r) => (
+                            <div key={r.id} className="rounded-control border border-line-subtle bg-surface-subtle p-3 text-xs space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold">{formatINR(r.amountInr)}</span>
+                                    <span className="rounded-full border border-line-strong px-2 py-0.5 text-[10px] font-bold">{r.status}</span>
+                                </div>
+                                <p className="text-ink-muted">{r.reason}</p>
+                                <div className="flex flex-wrap gap-2">
+                                    {r.status === 'PENDING_APPROVAL' && (
+                                        <Button
+                                            size="sm"
+                                            onClick={async () => {
+                                                try {
+                                                    await approveEscrowRefundRequest(r.id);
+                                                    pushToast({ title: 'Refund Approved', variant: 'success' });
+                                                    await loadWorkflow();
+                                                } catch (e: any) {
+                                                    pushToast({ title: 'Approval Failed', description: e?.message, variant: 'error' });
+                                                }
+                                            }}
+                                        >
+                                            Approve
+                                        </Button>
+                                    )}
+                                    {r.status === 'APPROVED' && (
+                                        <Button
+                                            size="sm"
+                                            onClick={async () => {
+                                                try {
+                                                    const res = await executeEscrowRefundRequest(r.id);
+                                                    pushToast({ title: 'Refund Executed', description: `${formatINR(res.data.refundedInr)} returned to Treasury.`, variant: 'success' });
+                                                    await loadWorkflow();
+                                                } catch (e: any) {
+                                                    pushToast({ title: 'Refund Failed', description: e?.message, variant: 'error' });
+                                                }
+                                            }}
+                                        >
+                                            Execute Refund
+                                        </Button>
+                                    )}
+                                </div>
+                            </div>
+                        ))
+                    )}
+                </Card>
+
+                <Card className="p-5 space-y-3 lg:col-span-2">
+                    <h3 className="text-sm font-bold">Agreement Documents</h3>
+                    <div className="flex flex-wrap items-end gap-2">
+                        <Select label="Category" value={docCategory} onChange={(e) => setDocCategory(e.target.value)} className="w-56">
+                            <option value="SIGNED_AGREEMENT">Signed agreement</option>
+                            <option value="VENDOR_INVOICE">Vendor invoice</option>
+                            <option value="DELIVERY_RECEIPT">Delivery receipt</option>
+                            <option value="WORK_COMPLETION">Work completion evidence</option>
+                            <option value="MILESTONE_EVIDENCE">Milestone evidence</option>
+                            <option value="DISPUTE_EVIDENCE">Dispute evidence</option>
+                            <option value="REFUND_SUPPORT">Refund supporting document</option>
+                        </Select>
+                        <label className="text-xs font-semibold text-ink-secondary">
+                            Upload (PDF, PNG, JPEG, TXT, CSV, XLSX • max 2 MB)
+                            <input
+                                type="file"
+                                accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,.xlsx"
+                                disabled={uploadingDoc}
+                                onChange={async (e) => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (!file) return;
+                                    setUploadingDoc(true);
+                                    try {
+                                        const contentBase64 = await new Promise<string>((resolve, reject) => {
+                                            const reader = new FileReader();
+                                            reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+                                            reader.onerror = () => reject(reader.error);
+                                            reader.readAsDataURL(file);
+                                        });
+                                        await uploadEscrowDocument(escrow.id, {
+                                            category: docCategory,
+                                            fileName: file.name,
+                                            mimeType: file.type || 'application/octet-stream',
+                                            contentBase64,
+                                        });
+                                        pushToast({ title: 'Document Uploaded', description: file.name, variant: 'success' });
+                                        await loadWorkflow();
+                                    } catch (err: any) {
+                                        pushToast({ title: 'Upload Failed', description: err?.message, variant: 'error' });
+                                    } finally {
+                                        setUploadingDoc(false);
+                                    }
+                                }}
+                                className="mt-1.5 block w-64 rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-xs text-ink-primary"
+                            />
+                        </label>
+                    </div>
+                    {documents.length === 0 ? (
+                        <p className="text-xs text-ink-muted">No documents attached.</p>
+                    ) : (
+                        <div className="grid sm:grid-cols-2 gap-2">
+                            {documents.map((d) => (
+                                <div key={d.id} className="rounded-control border border-line-subtle bg-surface-subtle p-2.5 text-xs">
+                                    <p className="font-semibold text-ink-primary">{d.fileName}</p>
+                                    <p className="text-[11px] text-ink-muted">
+                                        {d.category.replace(/_/g, ' ')} • {(d.sizeBytes / 1024).toFixed(1)} KB • {d.uploadedByName}
+                                    </p>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </Card>
+            </div>
+
             <ConfirmDialog
                 open={Boolean(verifyMsId)}
                 onClose={() => setVerifyMsId(null)}
@@ -1638,8 +2009,16 @@ export const EscrowDetail: React.FC = () => {
                 onConfirm={async () => {
                     if (!verifyMsId) return;
                     try {
-                        await verifyMilestone(verifyMsId);
-                        pushToast({ title: 'Milestone Released', variant: 'success' });
+                        const res = await verifyMilestone(verifyMsId);
+                        if (res.data.pendingApproval) {
+                            pushToast({
+                                title: 'Approval Required',
+                                description: res.data.message || 'A different Org Admin or Finance user must approve this release.',
+                                variant: 'info',
+                            });
+                        } else {
+                            pushToast({ title: 'Milestone Released', description: `${formatINR(res.data.releasedInr)} paid to vendor.`, variant: 'success' });
+                        }
                     } catch (e: any) {
                         pushToast({ title: 'Release Blocked', description: e.message, variant: 'error' });
                     }

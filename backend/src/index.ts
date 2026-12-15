@@ -18,6 +18,8 @@ import { orgAdminRouter } from './routes/orgAdmin.js';
 import { platformRouter } from './routes/platform.js';
 import { publicRouter } from './routes/public.js';
 import { treasuryRouter } from './routes/treasury.js';
+import { startExpiryScheduler } from './services/refundService.js';
+import { subscriptionsRouter } from './routes/subscriptions.js';
 
 loadEnv();
 
@@ -29,7 +31,14 @@ export function createApp() {
   const app = express();
   const corsOrigin = process.env.CORS_ORIGIN || '*';
   app.use(cors({ origin: corsOrigin }));
-  app.use(express.json({ limit: '5mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        (req as any).rawBody = buf;
+      },
+    })
+  );
 
   app.get('/', (_req, res) => {
     res.json({
@@ -97,6 +106,7 @@ export function createApp() {
 
   app.use('/api/platform', platformRouter);
   app.use('/api/treasury', treasuryRouter);
+  app.use('/api/subscriptions', subscriptionsRouter);
   app.use('/api', orgAdminRouter);
   app.use('/api', financeRouter);
   app.use('/api', employeeAndVendorRouter);
@@ -122,8 +132,12 @@ const isMainModule =
 if (isMainModule || process.env.RUPEE_VAULT_START_SERVER === 'true') {
   const port = Number(process.env.PORT) || 4000;
   const app = createApp();
+  const scheduler = startExpiryScheduler(getDb());
   app.listen(port, () => {
     console.log(`Rupee Vault backend listening on http://localhost:${port}`);
     console.log(`SQLite database: ${getDbPath()}`);
+    console.log('Automatic policy-expiry refund scheduler: running');
   });
+  process.on('SIGINT', () => scheduler.stop());
+  process.on('SIGTERM', () => scheduler.stop());
 }

@@ -2,6 +2,14 @@ import { Allocation, Policy, ReasonCode, RuleCheckResult, User } from '@/types';
 import { formatINR } from '@/utils/currency';
 import { formatDateIN } from '@/utils/dates';
 
+export function getEffectiveExpiryMs(...dates: Array<string | null | undefined>): number | null {
+  const valid = dates
+    .filter((d): d is string => Boolean(d))
+    .map((d) => new Date(d).getTime())
+    .filter((ms) => Number.isFinite(ms));
+  return valid.length ? Math.min(...valid) : null;
+}
+
 export function policyToPlainEnglish(policy: Policy): string {
   const { who, where, when, trigger } = policy.rules;
   const whoText =
@@ -28,6 +36,12 @@ export function evaluatePaymentRules(params: {
   mcc: string;
   location: string;
   amountInr: number;
+  spendContext?: {
+    dailySpentInr?: number;
+    monthlySpentInr?: number;
+  };
+  triggerVerified?: boolean;
+  nowMs?: number;
 }): {
   decision: 'passed' | 'declined';
   reasonCode: ReasonCode;
@@ -35,26 +49,43 @@ export function evaluatePaymentRules(params: {
   failedRule?: 'WHO' | 'WHERE' | 'WHEN' | 'TRIGGER';
   ruleResults: RuleCheckResult[];
 } {
-  const { policy, allocation, actor, merchantName, mcc, location, amountInr } = params;
-  const { who, where, when, trigger } = policy.rules;
+  const { policy, allocation, actor, merchantName, mcc, location, amountInr, spendContext, triggerVerified } = params;
+  const { who, where, when, trigger, limits } = policy.rules;
 
   const whoOk =
     (!who.requireKyc || actor.kycStatus === 'verified') &&
     (who.userIds.length === 0 || who.userIds.includes(actor.id));
 
-  const mccOk = where.allowedMccs.length === 0 || where.allowedMccs.includes(mcc);
+  const blockedMccs = where.blockedMccs || [];
+  const mccMode = where.mccMode || 'allowlist';
+  const mccBlocked = blockedMccs.includes(mcc);
+  const allowlistOk = where.allowedMccs.length === 0 || where.allowedMccs.includes(mcc);
+  const mccOk = !mccBlocked && (mccMode === 'blocklist' ? true : allowlistOk);
   const locOk =
     where.allowedLocations.length === 0 ||
     where.allowedLocations.includes('Pan-India') ||
     where.allowedLocations.includes(location);
-  const whereOk = mccOk && locOk;
+  const merchantAllowlist = (where.merchantAllowlist || []).map((m) => m.trim().toLowerCase()).filter(Boolean);
+  const merchantOk =
+    merchantAllowlist.length === 0 || merchantAllowlist.includes(merchantName.trim().toLowerCase());
+  const whereOk = mccOk && merchantOk && locOk;
 
-  const now = Date.now();
-  const expiryMs = new Date(allocation.expiresAt || when.endDate).getTime();
-  const whenOk = allocation.status === 'active' && (Number.isNaN(expiryMs) || now <= expiryMs);
+  const now = params.nowMs ?? Date.now();
+  const expiryMs = getEffectiveExpiryMs(allocation.expiresAt, when.endDate);
+  const startMs = when.startDate ? new Date(when.startDate).getTime() : null;
+  const policyActive = !policy.suspended && (policy.status === 'active' || policy.status === 'approved');
+  const whenOk =
+    allocation.status === 'active' &&
+    policyActive &&
+    (startMs === null || !Number.isFinite(startMs) || now >= startMs) &&
+    (expiryMs === null || now <= expiryMs);
 
+  const perTxnOk = !limits?.perTransactionInr || amountInr <= limits.perTransactionInr;
+  const dailyOk = !limits?.dailyInr || (spendContext?.dailySpentInr || 0) + amountInr <= limits.dailyInr;
+  const monthlyOk = !limits?.monthlyInr || (spendContext?.monthlySpentInr || 0) + amountInr <= limits.monthlyInr;
   const budgetOk = amountInr > 0 && amountInr <= allocation.remainingInr;
-  const triggerOk = budgetOk && (trigger.type === 'none' || trigger.type === 'invoice' || trigger.type === 'goods_receipt' || trigger.type === 'milestone');
+  const triggerTypeOk = trigger.type === 'none' || triggerVerified === true;
+  const triggerOk = budgetOk && perTxnOk && dailyOk && monthlyOk && triggerTypeOk;
 
   const ruleResults: RuleCheckResult[] = [
     {
@@ -68,10 +99,14 @@ export function evaluatePaymentRules(params: {
       rule: 'WHERE',
       passed: whereOk,
       detail: !mccOk
-        ? `MCC ${mcc} (${merchantName}) blocked — allowed: ${where.allowedMccs.join(', ')}`
-        : !locOk
-          ? `Location "${location}" outside geofence (${where.allowedLocations.join(', ')})`
-          : `${merchantName} • MCC ${mcc} • ${location}`,
+        ? mccBlocked
+          ? `MCC ${mcc} (${merchantName}) is explicitly restricted`
+          : `MCC ${mcc} (${merchantName}) blocked — allowed: ${where.allowedMccs.join(', ')}`
+        : !merchantOk
+          ? `Merchant "${merchantName}" not in allowlist (${where.merchantAllowlist.join(', ')})`
+          : !locOk
+            ? `Location "${location}" outside geofence (${where.allowedLocations.join(', ')})`
+            : `${merchantName} • MCC ${mcc} • ${location}`,
     },
     {
       rule: 'WHEN',
@@ -83,9 +118,17 @@ export function evaluatePaymentRules(params: {
     {
       rule: 'TRIGGER',
       passed: budgetOk && triggerOk,
-      detail: budgetOk
-        ? `${formatINR(amountInr)} within ${formatINR(allocation.remainingInr)} remaining`
-        : `${formatINR(amountInr)} exceeds ${formatINR(allocation.remainingInr)} remaining balance`,
+      detail: !budgetOk
+        ? `${formatINR(amountInr)} exceeds ${formatINR(allocation.remainingInr)} remaining balance`
+        : !perTxnOk
+          ? `${formatINR(amountInr)} exceeds per-transaction limit ${formatINR(limits?.perTransactionInr || 0)}`
+          : !dailyOk
+            ? `Daily limit ${formatINR(limits?.dailyInr || 0)} would be exceeded`
+            : !monthlyOk
+              ? `Monthly limit ${formatINR(limits?.monthlyInr || 0)} would be exceeded`
+              : !triggerTypeOk
+                ? `Trigger "${trigger.type}" has not been verified`
+                : `${formatINR(amountInr)} within ${formatINR(allocation.remainingInr)} remaining`,
     },
   ];
 
@@ -103,6 +146,15 @@ export function evaluatePaymentRules(params: {
       decision: 'declined',
       reasonCode: 'WHERE_MCC_BLOCKED',
       reasonExplanation: `MCC ${mcc} at ${merchantName} is outside allowed categories (${where.allowedMccs.join(', ')}).`,
+      failedRule: 'WHERE',
+      ruleResults,
+    };
+  }
+  if (!merchantOk) {
+    return {
+      decision: 'declined',
+      reasonCode: 'WHERE_MERCHANT_BLOCKED',
+      reasonExplanation: `Merchant "${merchantName}" is not in this policy's merchant allowlist (${where.merchantAllowlist.join(', ')}).`,
       failedRule: 'WHERE',
       ruleResults,
     };
@@ -130,6 +182,28 @@ export function evaluatePaymentRules(params: {
       decision: 'declined',
       reasonCode: 'BUDGET_EXCEEDED',
       reasonExplanation: `Requested ${formatINR(amountInr)} exceeds remaining tagged balance of ${formatINR(allocation.remainingInr)}.`,
+      failedRule: 'TRIGGER',
+      ruleResults,
+    };
+  }
+  if (!perTxnOk || !dailyOk || !monthlyOk) {
+    return {
+      decision: 'declined',
+      reasonCode: 'BUDGET_EXCEEDED',
+      reasonExplanation: !perTxnOk
+        ? `Requested ${formatINR(amountInr)} exceeds the per-transaction limit of ${formatINR(limits?.perTransactionInr || 0)}.`
+        : !dailyOk
+          ? `This payment would exceed the daily limit of ${formatINR(limits?.dailyInr || 0)}.`
+          : `This payment would exceed the monthly limit of ${formatINR(limits?.monthlyInr || 0)}.`,
+      failedRule: 'TRIGGER',
+      ruleResults,
+    };
+  }
+  if (!triggerOk) {
+    return {
+      decision: 'declined',
+      reasonCode: 'TRIGGER_NOT_VERIFIED',
+      reasonExplanation: 'The required release trigger has not been verified.',
       failedRule: 'TRIGGER',
       ruleResults,
     };

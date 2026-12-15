@@ -29,7 +29,6 @@ export const OnboardingCheckoutModal: React.FC<OnboardingCheckoutModalProps> = (
     const pushToast = useToastStore((s) => s.pushToast);
 
     const [companyName, setCompanyName] = React.useState('');
-    const [gstin, setGstin] = React.useState('');
     const [industry, setIndustry] = React.useState('');
     const [city, setCity] = React.useState('');
     const [adminName, setAdminName] = React.useState('');
@@ -71,7 +70,6 @@ export const OnboardingCheckoutModal: React.FC<OnboardingCheckoutModalProps> = (
                 billingCycle,
                 deployment: selectedTier?.id || deployment,
                 companyName: companyName.trim(),
-                gstin: gstin.trim() || undefined,
                 industry: industry.trim() || undefined,
                 city: city.trim() || undefined,
                 adminName: adminName.trim(),
@@ -113,7 +111,7 @@ export const OnboardingCheckoutModal: React.FC<OnboardingCheckoutModalProps> = (
                         });
                         pushToast({
                             title: 'Workspace Activated',
-                            description: `${verified.org.name} & ORG_POOL Treasury Wallet provisioned.`,
+                            description: `${verified.org.name} activated. Complete KYB and create your Treasury wallet next.`,
                             variant: 'success',
                         });
                         onClose();
@@ -187,12 +185,6 @@ export const OnboardingCheckoutModal: React.FC<OnboardingCheckoutModalProps> = (
                         />
                     </div>
                     <Input
-                        label="GSTIN (Optional)"
-                        value={gstin}
-                        onChange={(e) => setGstin(e.target.value)}
-                        placeholder={settings?.defaultGstinPlaceholder || '15-character GSTIN'}
-                    />
-                    <Input
                         label="City (Optional)"
                         value={city}
                         onChange={(e) => setCity(e.target.value)}
@@ -239,7 +231,7 @@ export const OnboardingCheckoutModal: React.FC<OnboardingCheckoutModalProps> = (
                 <div className="flex items-center justify-between gap-3 pt-2">
                     <span className="inline-flex items-center gap-1.5 text-xs text-ink-muted">
                         <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                        {testMode ? 'Razorpay Test Mode • Provisions ORG_POOL wallet' : 'Razorpay Checkout • Provisions ORG_POOL wallet'}
+                        {testMode ? 'Razorpay Test Mode • Activates workspace' : 'Razorpay Checkout • Activates workspace'}
                     </span>
                     <div className="flex gap-2">
                         <Button type="button" variant="secondary" onClick={onClose} disabled={submitting}>

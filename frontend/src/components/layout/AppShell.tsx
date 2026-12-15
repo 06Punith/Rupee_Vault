@@ -25,6 +25,7 @@ import { formatINR } from '@/utils/currency';
 import { formatDateTimeIN } from '@/utils/dates';
 import { Modal } from '@/components/ui/Primitives';
 import { BrandVaultIcon } from '@/components/shared/SharedComponents';
+import { OrgKybSetupModal } from '@/components/shared/OrgKybSetupModal';
 
 export const RoleGuard: React.FC<{ allowedRoles: Role[]; children: React.ReactNode }> = ({
     allowedRoles,
@@ -83,7 +84,7 @@ export const AppShell: React.FC = () => {
     const location = useLocation();
     const { theme, toggleTheme } = useThemeStore();
     const { currentUserId, activeOrgId, logout } = useAuthStore();
-    const { users, orgs, transactions, vendors, notifications, supportTickets, referenceData, settings } = useDbStore();
+    const { users, orgs, wallets, transactions, vendors, notifications, supportTickets, referenceData, settings } = useDbStore();
     const {
         sidebarCollapsed,
         mobileMenuOpen,
@@ -97,6 +98,12 @@ export const AppShell: React.FC = () => {
 
     const currentUser = users.find((u) => u.id === currentUserId);
     const activeOrg = orgs.find((o) => o.id === activeOrgId);
+    const requiresOrgSetup =
+        Boolean(currentUser) &&
+        (currentUser!.role === 'org_admin' || currentUser!.role === 'finance') &&
+        (!activeOrg ||
+            activeOrg.kybStatus !== 'verified' ||
+            !wallets.some((w) => w.walletType === 'ORG_POOL' && !w.frozen));
     const [cmdQuery, setCmdQuery] = React.useState('');
     const [notifOpen, setNotifOpen] = React.useState(false);
     const notifRef = React.useRef<HTMLDivElement>(null);
@@ -518,7 +525,25 @@ export const AppShell: React.FC = () => {
 
                 {/* Page Body */}
                 <main className="flex-1 p-4 sm:p-6 pb-20 md:pb-6 max-w-[1440px] w-full mx-auto">
-                    <Outlet />
+                    {requiresOrgSetup ? (
+                        <div className="min-h-[60vh] rounded-card border border-brand-blue/30 bg-surface p-6">
+                            <h1 className="text-xl font-extrabold text-ink-primary">Complete organisation setup</h1>
+                            <p className="mt-1 text-sm text-ink-secondary">
+                                Complete KYB, add your bank account and create the PIN-protected Master Treasury wallet
+                                before opening the dashboard.
+                            </p>
+                            <OrgKybSetupModal
+                                open
+                                required
+                                onClose={() => undefined}
+                                onCompleted={() =>
+                                    navigate(getRoleDefaultHome(currentUser!.role, referenceData.roleDefinitions))
+                                }
+                            />
+                        </div>
+                    ) : (
+                        <Outlet />
+                    )}
                 </main>
 
                 {/* Mobile Bottom Action Bar */}

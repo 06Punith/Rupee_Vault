@@ -8,12 +8,13 @@ import {
     requestPasswordReset,
     signupOrg,
     superAdminLoginWithApi,
+    superAdminRequestOtp,
 } from '@/api';
 import { getRoleDefaultHome } from '@/routes/routeConfig';
 import { useAuthStore, useDbStore, useToastStore } from '@/store';
-import { Organisation, Plan, PlatformSettings, RoleDefinition } from '@/types';
+import { Plan, PlatformSettings, RoleDefinition } from '@/types';
 import { formatINR } from '@/utils/currency';
-import { Button, Card, Input, Select } from '@/components/ui/Primitives';
+import { Button, Card, Input } from '@/components/ui/Primitives';
 import { BrandVaultIcon, Stepper } from '@/components/shared/SharedComponents';
 
 export const LoginPage: React.FC = () => {
@@ -21,43 +22,33 @@ export const LoginPage: React.FC = () => {
     const { isAuthenticated } = useAuthStore();
     const pushToast = useToastStore((s) => s.pushToast);
 
-    const [orgs, setOrgs] = React.useState<Organisation[]>([]);
     const [roleDefinitions, setRoleDefinitions] = React.useState<RoleDefinition[]>([]);
     const [settings, setSettings] = React.useState<PlatformSettings | null>(null);
-    const [loadingOptions, setLoadingOptions] = React.useState(true);
 
     const [step, setStep] = React.useState<'creds' | 'otp'>('creds');
-    const [orgId, setOrgId] = React.useState('');
     const [email, setEmail] = React.useState('');
     const [password, setPassword] = React.useState('');
     const [otp, setOtp] = React.useState('');
     const [challengeId, setChallengeId] = React.useState('');
+    const [maskedEmail, setMaskedEmail] = React.useState('');
     const [submitting, setSubmitting] = React.useState(false);
 
     React.useEffect(() => {
         let active = true;
-        setLoadingOptions(true);
         fetchPublicAuthOptions()
             .then((data) => {
                 if (!active) return;
-                setOrgs(data.orgs);
                 setRoleDefinitions(data.roleDefinitions || []);
                 setSettings(data.settings || null);
-                if (data.orgs[0]) {
-                    setOrgId((prev) => prev || data.orgs[0].id);
-                }
             })
             .catch((err: any) => {
                 if (active) {
                     pushToast({
-                        title: 'Unable to Load Organisations',
+                        title: 'Unable to Load Sign-in Options',
                         description: err?.message || 'Check backend database connection.',
                         variant: 'error',
                     });
                 }
-            })
-            .finally(() => {
-                if (active) setLoadingOptions(false);
             });
         return () => {
             active = false;
@@ -75,17 +66,10 @@ export const LoginPage: React.FC = () => {
             }
             setSubmitting(true);
             try {
-                const res = await requestLoginOtp({ email: email.trim(), password, orgId });
+                const res = await requestLoginOtp({ email: email.trim(), password });
                 setChallengeId(res.data.challengeId);
+                setMaskedEmail(res.data.maskedEmail || '');
                 setStep('otp');
-                const validMins = Math.max(1, Math.round((res.data.expiresInSeconds || 300) / 60));
-                pushToast({
-                    title: 'OTP Generated in Database',
-                    description: res.data.simulatedOtp
-                        ? `Test Mode OTP: ${res.data.simulatedOtp} (valid for ${validMins} min)`
-                        : `Enter the ${otpLength}-digit OTP sent to your verified device (valid for ${validMins} min).`,
-                    variant: 'info',
-                });
             } catch (err: any) {
                 pushToast({ title: 'Authentication Failed', description: err?.message || 'Invalid credentials.', variant: 'error' });
             } finally {
@@ -103,7 +87,6 @@ export const LoginPage: React.FC = () => {
             const res = await loginWithApi({
                 email: email.trim(),
                 password,
-                orgId,
                 otp: otp.trim(),
                 challengeId,
             });
@@ -152,21 +135,11 @@ export const LoginPage: React.FC = () => {
                         {step === 'otp' ? 'Back to credentials' : 'Back'}
                     </button>
                     <h1 className="text-xl font-extrabold">{step === 'creds' ? 'Sign in to workspace' : 'Verify 2FA OTP'}</h1>
-                    <p className="text-xs text-ink-muted mt-1">Database-verified multi-tenant e₹ access control</p>
                 </div>
 
                 <form onSubmit={handleLogin} className="space-y-3.5">
                     {step === 'creds' ? (
                         <>
-                            <Select label="Organisation" value={orgId} onChange={(e) => setOrgId(e.target.value)} disabled={loadingOptions}>
-                                {orgs.length === 0 ? (
-                                    <option value="">{loadingOptions ? 'Loading organisations…' : 'No active organisations found'}</option>
-                                ) : (
-                                    orgs.map((o) => (
-                                        <option key={o.id} value={o.id}>{o.name}</option>
-                                    ))
-                                )}
-                            </Select>
                             <Input
                                 label="Work Email or Employee Username"
                                 type="text"
@@ -188,14 +161,20 @@ export const LoginPage: React.FC = () => {
                             </div>
                         </>
                     ) : (
-                        <Input
-                            label={`${otpLength}-Digit OTP`}
-                            value={otp}
-                            onChange={(e) => setOtp(e.target.value)}
-                            maxLength={otpLength}
-                            placeholder={`Enter ${otpLength}-digit OTP`}
-                            required
-                        />
+                        <>
+                            <p className="rounded-control bg-surface-subtle px-3 py-2 text-xs text-ink-secondary">
+                                OTP sent to <strong>{maskedEmail || 'your verified email'}</strong>
+                            </p>
+                            <Input
+                                label={`${otpLength}-Digit OTP`}
+                                value={otp}
+                                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                                maxLength={otpLength}
+                                inputMode="numeric"
+                                placeholder={`Enter ${otpLength}-digit OTP`}
+                                required
+                            />
+                        </>
                     )}
                     <div className="flex gap-2">
                         {step === 'otp' && (
@@ -234,16 +213,42 @@ export const SuperAdminLoginPage: React.FC = () => {
 
     const [username, setUsername] = React.useState('');
     const [password, setPassword] = React.useState('');
+    const [step, setStep] = React.useState<'creds' | 'otp'>('creds');
+    const [otp, setOtp] = React.useState('');
+    const [challengeId, setChallengeId] = React.useState('');
+    const [maskedEmail, setMaskedEmail] = React.useState('');
     const [submitting, setSubmitting] = React.useState(false);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!username.trim() || !password) {
-            pushToast({
-                title: 'Missing Credentials',
-                description: 'Enter Super Admin username and password.',
-                variant: 'error',
-            });
+        if (step === 'creds') {
+            if (!username.trim() || !password) {
+                pushToast({
+                    title: 'Missing Credentials',
+                    description: 'Enter Super Admin username and password.',
+                    variant: 'error',
+                });
+                return;
+            }
+            setSubmitting(true);
+            try {
+                const res = await superAdminRequestOtp({ username: username.trim(), password });
+                setChallengeId(res.data.challengeId);
+                setMaskedEmail(res.data.maskedEmail || '');
+                setStep('otp');
+            } catch (err: any) {
+                pushToast({
+                    title: 'Super Admin Login Failed',
+                    description: err?.message || 'Invalid Super Admin credentials.',
+                    variant: 'error',
+                });
+            } finally {
+                setSubmitting(false);
+            }
+            return;
+        }
+        if (!otp.trim()) {
+            pushToast({ title: 'OTP Required', variant: 'error' });
             return;
         }
         setSubmitting(true);
@@ -251,12 +256,14 @@ export const SuperAdminLoginPage: React.FC = () => {
             const res = await superAdminLoginWithApi({
                 username: username.trim(),
                 password,
+                otp: otp.trim(),
+                challengeId,
             });
             navigate(res.data.redirectUrl || '/platform/dashboard', { replace: true });
         } catch (err: any) {
             pushToast({
                 title: 'Super Admin Login Failed',
-                description: err?.message || 'Invalid Super Admin credentials.',
+                description: err?.message || 'Invalid or expired OTP.',
                 variant: 'error',
             });
         } finally {
@@ -285,33 +292,54 @@ export const SuperAdminLoginPage: React.FC = () => {
                     >
                         <ArrowLeft className="w-3.5 h-3.5" /> Back
                     </button>
-                    <h1 className="text-xl font-extrabold">Super Admin Login</h1>
+                    <h1 className="text-xl font-extrabold">{step === 'creds' ? 'Super Admin Login' : 'Verify Super Admin OTP'}</h1>
                     <p className="text-xs text-ink-muted mt-1">
-                        Platform Control Portal • Authenticated via environment credentials
+                        {step === 'creds'
+                            ? 'Platform Control Portal • Authenticated via environment credentials'
+                            : `Enter the OTP sent to ${maskedEmail || 'your verified email'}.`}
                     </p>
                 </div>
 
                 <form onSubmit={handleSubmit} className="space-y-3.5" autoComplete="off">
-                    <Input
-                        label="Username"
-                        type="text"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="Enter super admin username"
-                        autoComplete="off"
-                        required
-                    />
-                    <Input
-                        label="Password"
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Enter super admin password"
-                        autoComplete="new-password"
-                        required
-                    />
+                    {step === 'creds' ? (
+                        <>
+                            <Input
+                                label="Username"
+                                type="text"
+                                value={username}
+                                onChange={(e) => setUsername(e.target.value)}
+                                placeholder="Enter super admin username"
+                                autoComplete="off"
+                                required
+                            />
+                            <Input
+                                label="Password"
+                                type="password"
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                placeholder="Enter super admin password"
+                                autoComplete="new-password"
+                                required
+                            />
+                        </>
+                    ) : (
+                        <>
+                            <Input
+                                label="OTP"
+                                value={otp}
+                                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                                maxLength={8}
+                                inputMode="numeric"
+                                placeholder="Enter email OTP"
+                                required
+                            />
+                            <Button type="button" variant="secondary" onClick={() => { setStep('creds'); setOtp(''); }}>
+                                Back to credentials
+                            </Button>
+                        </>
+                    )}
                     <Button type="submit" className="w-full" loading={submitting}>
-                        Sign In to Super Admin Dashboard
+                        {step === 'creds' ? 'Continue to OTP' : 'Verify & Enter Super Admin Dashboard'}
                     </Button>
                 </form>
             </Card>

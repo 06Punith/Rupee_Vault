@@ -34,11 +34,19 @@ import { PageHeader } from '@/components/layout/AppShell';
 import { Button, Card, Input, Modal, Select } from '@/components/ui/Primitives';
 import { EmptyState, StatCard, StatusBadge, Stepper } from '@/components/shared/SharedComponents';
 import { DataTable } from '@/components/shared/DataTable';
+import { OrgKybSetupModal } from '@/components/shared/OrgKybSetupModal';
 import { CategoryBarChart, DistributionPieChart, SpendAreaChart } from '@/components/charts/Charts';
 
 export const OrgDashboard: React.FC = () => {
     const navigate = useNavigate();
-    const { policies, users, wallets, transactions, referenceData } = useDbStore();
+    const { policies, users, wallets, transactions, referenceData, orgs } = useDbStore();
+    const activeOrgId = useAuthStore((s) => s.activeOrgId);
+    const activeOrg = orgs.find((o) => o.id === activeOrgId);
+    const needsKyb =
+        !activeOrg ||
+        activeOrg.kybStatus !== 'verified' ||
+        !wallets.some((w) => w.walletType === 'ORG_POOL' && !w.frozen);
+    const [kybOpen, setKybOpen] = React.useState(false);
 
     React.useEffect(() => {
         void fetchPolicies();
@@ -76,6 +84,11 @@ export const OrgDashboard: React.FC = () => {
                 breadcrumbs={['Org & Finance', 'Dashboard']}
                 action={
                     <div className="flex flex-wrap gap-2">
+                        {needsKyb && (
+                            <Button onClick={() => setKybOpen(true)}>
+                                <Vault className="w-4 h-4" /> Complete KYB &amp; Add Bank Account
+                            </Button>
+                        )}
                         <Link to="/finance/allocations">
                             <Button variant="secondary"><Tags className="w-4 h-4" /> Issue Tagged e₹</Button>
                         </Link>
@@ -85,6 +98,18 @@ export const OrgDashboard: React.FC = () => {
                     </div>
                 }
             />
+            {needsKyb && (
+                <Card className="mb-5 border-brand-blue/40 bg-brand-blue/5 p-4">
+                    <p className="text-sm font-bold text-ink-primary">Organisation setup is incomplete</p>
+                    <p className="mt-1 text-xs text-ink-secondary">
+                        Complete KYB, link your bank account and create the PIN-protected Master Treasury wallet. Treasury
+                        balance stays ₹0 until then.
+                    </p>
+                    <Button className="mt-3" size="sm" onClick={() => setKybOpen(true)}>
+                        Complete KYB &amp; Add Bank Account
+                    </Button>
+                </Card>
+            )}
             <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
                 <StatCard title="Active Policies" value={activePoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle={`${suspendedPoliciesCount} suspended • ${policies.length} total`} onClick={() => navigate('/org/policies')} />
                 <StatCard title="Suspended Policies" value={suspendedPoliciesCount} icon={<FileCheck2 className="w-5 h-5" />} subtitle={`${policies.length} total policies`} onClick={() => navigate('/org/policies')} />
@@ -110,6 +135,7 @@ export const OrgDashboard: React.FC = () => {
                     <CategoryBarChart data={roleCounts} />
                 </Card>
             </div>
+            <OrgKybSetupModal open={kybOpen} onClose={() => setKybOpen(false)} />
         </div>
     );
 };
@@ -280,9 +306,7 @@ export const UsersManagement: React.FC = () => {
                 });
                 pushToast({
                     title: 'Employee Registered',
-                    description: res.data.wallet
-                        ? `${vals.name.trim()} (${res.data.id}) added with Active wallet ${res.data.wallet.id} (₹0).`
-                        : `${vals.name.trim()} (${res.data.id}) added as employee.`,
+                    description: `${vals.name.trim()} (${res.data.id}) added with Pending KYC. Wallet access unlocks after the employee completes KYC at login.`,
                     variant: 'success',
                 });
             } else {
@@ -451,6 +475,22 @@ export const UsersManagement: React.FC = () => {
                     </div>
                 );
             },
+        },
+        {
+            accessorKey: 'kycStatus',
+            header: 'KYC',
+            cell: ({ row }) => (
+                <StatusBadge
+                    status={row.original.kycStatus}
+                    label={
+                        row.original.kycStatus === 'verified'
+                            ? 'Verified'
+                            : row.original.kycStatus === 'rejected'
+                              ? 'Rejected'
+                              : 'Pending KYC'
+                    }
+                />
+            ),
         },
         {
             accessorKey: 'status',
@@ -1052,6 +1092,12 @@ export const PolicyBuilder: React.FC = () => {
     const [budgetInr, setBudgetInr] = React.useState(0);
     const [selectedUsers, setSelectedUsers] = React.useState<string[]>([]);
     const [selectedMccs, setSelectedMccs] = React.useState<string[]>([]);
+    const [blockedMccs, setBlockedMccs] = React.useState<string[]>([]);
+    const [mccMode, setMccMode] = React.useState<'allowlist' | 'blocklist'>('allowlist');
+    const [mccSearch, setMccSearch] = React.useState('');
+    const [perTransactionLimit, setPerTransactionLimit] = React.useState(0);
+    const [dailyLimit, setDailyLimit] = React.useState(0);
+    const [monthlyLimit, setMonthlyLimit] = React.useState(0);
     const [merchantAllowlist, setMerchantAllowlist] = React.useState('');
     const [selectedLocations, setSelectedLocations] = React.useState<string[]>([]);
     const [preset, setPreset] = React.useState<'7d' | '30d' | '90d' | 'custom'>(
@@ -1080,6 +1126,12 @@ export const PolicyBuilder: React.FC = () => {
     }>({});
 
     const employeeUsers = React.useMemo(() => users.filter((u) => u.role === 'employee'), [users]);
+    const filteredMccs = React.useMemo(() => {
+        const q = mccSearch.trim().toLowerCase();
+        return mccCatalog
+            .filter((m) => m.status === 'active')
+            .filter((m) => !q || m.code.includes(q) || m.label.toLowerCase().includes(q) || m.category.toLowerCase().includes(q));
+    }, [mccCatalog, mccSearch]);
     const clearFieldError = (field: keyof typeof errors) => {
         setErrors((prev) => (prev[field] ? { ...prev, [field]: undefined } : prev));
     };
@@ -1099,7 +1151,7 @@ export const PolicyBuilder: React.FC = () => {
                         : 'Select at least one authorised employee.';
             }
         } else if (stepIdx === 1) {
-            if (selectedMccs.length === 0) {
+            if (mccMode === 'allowlist' && selectedMccs.length === 0) {
                 nextErrors.selectedMccs = 'Select at least one allowed merchant category (MCC).';
             }
             if (selectedLocations.length === 0) {
@@ -1165,8 +1217,15 @@ export const PolicyBuilder: React.FC = () => {
 
     const selectedPresetObj = policyValidityPresets.find((p) => p.id === preset);
     const presetDays = selectedPresetObj?.days ?? settings.defaultAllocationValidityDays ?? 30;
-    const parsedCustomStart = customStart ? new Date(customStart) : null;
-    const parsedCustomEnd = customEnd ? new Date(customEnd) : null;
+    const parseLocalDate = (value: string, endOfDay: boolean): Date | null => {
+        const [year, month, day] = value.split('-').map(Number);
+        if (!year || !month || !day) return null;
+        return endOfDay
+            ? new Date(year, month - 1, day, 23, 59, 59, 999)
+            : new Date(year, month - 1, day, 0, 0, 0, 0);
+    };
+    const parsedCustomStart = customStart ? parseLocalDate(customStart, false) : null;
+    const parsedCustomEnd = customEnd ? parseLocalDate(customEnd, true) : null;
     const startDateIso =
         preset === 'custom'
             ? parsedCustomStart && !Number.isNaN(parsedCustomStart.getTime())
@@ -1183,6 +1242,8 @@ export const PolicyBuilder: React.FC = () => {
         who: { userIds: selectedUsers, vendorIds: [], requireKyc: true },
         where: {
             allowedMccs: selectedMccs,
+            blockedMccs,
+            mccMode,
             merchantAllowlist: merchantAllowlist.split(',').map((s) => s.trim()).filter(Boolean),
             allowedLocations: selectedLocations,
         },
@@ -1192,6 +1253,11 @@ export const PolicyBuilder: React.FC = () => {
             preset,
         },
         trigger: { type: triggerType, requiresProof },
+        limits: {
+            ...(perTransactionLimit > 0 ? { perTransactionInr: perTransactionLimit } : {}),
+            ...(dailyLimit > 0 ? { dailyInr: dailyLimit } : {}),
+            ...(monthlyLimit > 0 ? { monthlyInr: monthlyLimit } : {}),
+        },
         onExpiry: 'refund_to_treasury',
     };
     const liveHash = computeRulesHash(rules, budgetInr);
@@ -1317,26 +1383,79 @@ export const PolicyBuilder: React.FC = () => {
 
                     {step === 1 && (
                         <>
-                            <div>
-                                <p className="text-xs font-medium text-ink-secondary mb-2">WHERE: Allowed Merchant Categories (MCC) *</p>
-                                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                                    {mccCatalog.map((m) => {
-                                        const active = selectedMccs.includes(m.code);
+                            <div className="space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <p className="text-xs font-medium text-ink-secondary">WHERE: Merchant Category (MCC) rules</p>
+                                        <p className="text-[11px] text-ink-muted mt-0.5">
+                                            {mccMode === 'allowlist'
+                                                ? 'Only the selected MCCs are permitted.'
+                                                : 'Selected MCCs are restricted; other verified MCCs may pass.'}
+                                        </p>
+                                    </div>
+                                    <div className="inline-flex rounded-control border border-line-strong overflow-hidden text-xs font-semibold">
+                                        {(['allowlist', 'blocklist'] as const).map((mode) => (
+                                            <button
+                                                key={mode}
+                                                type="button"
+                                                onClick={() => setMccMode(mode)}
+                                                className={`px-3 py-1.5 ${mccMode === mode ? 'bg-brand-gradient text-white' : 'bg-surface text-ink-secondary hover:bg-hover'}`}
+                                            >
+                                                {mode === 'allowlist' ? 'Allow-list' : 'Block-list'}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                                <Input
+                                    value={mccSearch}
+                                    onChange={(e) => setMccSearch(e.target.value)}
+                                    placeholder="Search MCC by code, category or description…"
+                                />
+                                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-80 overflow-y-auto pr-1">
+                                    {filteredMccs.slice(0, 120).map((m) => {
+                                        const active =
+                                            mccMode === 'allowlist' ? selectedMccs.includes(m.code) : blockedMccs.includes(m.code);
+                                        const inOtherList =
+                                            mccMode === 'allowlist' ? blockedMccs.includes(m.code) : selectedMccs.includes(m.code);
                                         return (
                                             <button
                                                 key={m.code}
                                                 type="button"
                                                 onClick={() => {
-                                                    setSelectedMccs(active ? selectedMccs.filter((c) => c !== m.code) : [...selectedMccs, m.code]);
-                                                    clearFieldError('selectedMccs');
+                                                    if (mccMode === 'allowlist') {
+                                                        setSelectedMccs(active ? selectedMccs.filter((c) => c !== m.code) : [...selectedMccs, m.code]);
+                                                        clearFieldError('selectedMccs');
+                                                    } else {
+                                                        setBlockedMccs(active ? blockedMccs.filter((c) => c !== m.code) : [...blockedMccs, m.code]);
+                                                    }
                                                 }}
-                                                className={`p-3 text-left rounded-control border text-xs ${active ? 'border-brand-blue bg-brand-blue/10 font-semibold' : errors.selectedMccs ? 'border-red-500' : 'border-line-subtle'
-                                                    }`}
+                                                className={`p-3 text-left rounded-control border text-xs ${
+                                                    active
+                                                        ? mccMode === 'allowlist'
+                                                            ? 'border-brand-blue bg-brand-blue/10 font-semibold'
+                                                            : 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] font-semibold'
+                                                        : errors.selectedMccs
+                                                          ? 'border-red-500'
+                                                          : 'border-line-subtle'
+                                                }`}
                                             >
                                                 <span className="font-mono">{m.code}</span> — {m.label}
+                                                <span className="mt-1 block text-[10px] text-ink-muted">{m.category}</span>
+                                                {inOtherList && (
+                                                    <span className="mt-1 block text-[10px] font-semibold text-[var(--status-warning-text)]">
+                                                        Also in {mccMode === 'allowlist' ? 'block-list' : 'allow-list'}
+                                                    </span>
+                                                )}
                                             </button>
                                         );
                                     })}
+                                </div>
+                                <div className="flex flex-wrap gap-3 text-[11px] text-ink-muted">
+                                    <span>Allowed: <strong className="text-ink-primary">{selectedMccs.length}</strong></span>
+                                    <span>Restricted: <strong className="text-ink-primary">{blockedMccs.length}</strong></span>
+                                    <span>
+                                        Showing {Math.min(120, filteredMccs.length)} of {filteredMccs.length} active MCCs
+                                    </span>
                                 </div>
                                 {errors.selectedMccs && <p className="text-xs text-red-500 mt-1.5">{errors.selectedMccs}</p>}
                             </div>
@@ -1419,6 +1538,32 @@ export const PolicyBuilder: React.FC = () => {
                             <div className="p-3.5 rounded-control bg-surface-subtle text-xs">
                                 <strong>onExpiry Rule:</strong> <code>refund_to_treasury</code> — Unspent e₹ automatically sweeps back to Master Treasury at window end.
                             </div>
+                            <div>
+                                <p className="mb-2 text-xs font-medium text-ink-secondary">Spending Limits (optional, ₹)</p>
+                                <div className="grid sm:grid-cols-3 gap-3">
+                                    <Input
+                                        label="Per Transaction"
+                                        type="number"
+                                        value={perTransactionLimit || ''}
+                                        onChange={(e) => setPerTransactionLimit(Number(e.target.value))}
+                                        placeholder="No limit"
+                                    />
+                                    <Input
+                                        label="Daily"
+                                        type="number"
+                                        value={dailyLimit || ''}
+                                        onChange={(e) => setDailyLimit(Number(e.target.value))}
+                                        placeholder="No limit"
+                                    />
+                                    <Input
+                                        label="Monthly"
+                                        type="number"
+                                        value={monthlyLimit || ''}
+                                        onChange={(e) => setMonthlyLimit(Number(e.target.value))}
+                                        placeholder="No limit"
+                                    />
+                                </div>
+                            </div>
                         </>
                     )}
 
@@ -1500,6 +1645,11 @@ export const PolicyDetail: React.FC = () => {
         code,
         label: mccCatalog.find((m) => m.code === code)?.label,
     }));
+    const blockedMccs = (policy.rules.where.blockedMccs || []).map((code) => ({
+        code,
+        label: mccCatalog.find((m) => m.code === code)?.label,
+    }));
+    const policyLimits = policy.rules.limits || {};
     const validityPresetLabel =
         policyValidityPresets.find((p) => p.id === policy.rules.when.preset)?.label || policy.rules.when.preset;
     const triggerTypeLabel =
@@ -1642,9 +1792,11 @@ export const PolicyDetail: React.FC = () => {
                         <div className="space-y-3 pt-3 border-t border-line-subtle text-xs">
                             <p className="text-xs font-bold uppercase tracking-wider text-ink-muted">2. WHERE (MCC &amp; Geofence)</p>
                             <div className="space-y-1.5">
-                                <p className="font-semibold text-ink-secondary">Allowed Merchant Categories (MCC)</p>
+                                <p className="font-semibold text-ink-secondary">
+                                    Allowed Merchant Categories (MCC) • mode: {policy.rules.where.mccMode || 'allowlist'}
+                                </p>
                                 {allowedMccs.length === 0 ? (
-                                    <p className="text-ink-muted">No MCC restrictions configured.</p>
+                                    <p className="text-ink-muted">No MCC allow-list configured.</p>
                                 ) : (
                                     <div className="grid sm:grid-cols-2 gap-2">
                                         {allowedMccs.map(({ code, label }) => (
@@ -1656,6 +1808,40 @@ export const PolicyDetail: React.FC = () => {
                                     </div>
                                 )}
                             </div>
+                            <div className="space-y-1.5">
+                                <p className="font-semibold text-ink-secondary">Restricted Merchant Categories (MCC)</p>
+                                {blockedMccs.length === 0 ? (
+                                    <p className="text-ink-muted">No MCC block-list configured.</p>
+                                ) : (
+                                    <div className="grid sm:grid-cols-2 gap-2">
+                                        {blockedMccs.map(({ code, label }) => (
+                                            <div key={code} className="p-2.5 rounded-control border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)]">
+                                                <span className="font-mono font-semibold text-ink-primary">{code}</span>
+                                                {label && <span className="text-ink-secondary"> — {label}</span>}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                            {(policyLimits.perTransactionInr || policyLimits.dailyInr || policyLimits.monthlyInr) && (
+                                <div className="flex flex-wrap gap-2">
+                                    {policyLimits.perTransactionInr ? (
+                                        <span className="rounded-full border border-line-subtle bg-surface-subtle px-2.5 py-1 font-medium">
+                                            Per txn: {formatINR(policyLimits.perTransactionInr)}
+                                        </span>
+                                    ) : null}
+                                    {policyLimits.dailyInr ? (
+                                        <span className="rounded-full border border-line-subtle bg-surface-subtle px-2.5 py-1 font-medium">
+                                            Daily: {formatINR(policyLimits.dailyInr)}
+                                        </span>
+                                    ) : null}
+                                    {policyLimits.monthlyInr ? (
+                                        <span className="rounded-full border border-line-subtle bg-surface-subtle px-2.5 py-1 font-medium">
+                                            Monthly: {formatINR(policyLimits.monthlyInr)}
+                                        </span>
+                                    ) : null}
+                                </div>
+                            )}
                             <div className="grid sm:grid-cols-2 gap-4">
                                 <div className="space-y-1.5">
                                     <p className="font-semibold text-ink-secondary">Allowed Locations</p>

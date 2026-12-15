@@ -282,3 +282,70 @@ Invoke-RestMethod -Method Patch "$BASE/platform/tickets/$($ticket.id)" -Headers 
 # 6. Employee confirms ticket now shows status = resolved
 Invoke-RestMethod -Method Get "$BASE/support/tickets" -Headers $empHeaders
 ```
+
+## 5. Automatic Policy Expiry Refunds & MCC Management
+
+### Expiry scheduler
+The backend starts an expiry sweep on boot and repeats every 60 seconds by default. It processes overdue allocations without any user login.
+
+```powershell
+$env:REFUND_SCHEDULER_INTERVAL_MS = "60000"  # optional
+$env:REFUND_MAX_ATTEMPTS = "10"              # optional
+cd backend
+npm run dev
+```
+
+Unspent allocation balances are refunded to the **original Treasury wallet** recorded at allocation time. Each refund creates a `clawback` transaction, balanced journal lines (Dr 1101 Treasury / Cr 1102 Employee tagged e?), audit log entries, and an `allocation_refunds` record.
+
+### Refund APIs (org_admin / finance)
+- `GET /api/refunds`
+- `GET /api/refunds/summary`
+- `GET /api/refunds/:id`
+- `POST /api/refunds/:id/retry`
+- `GET /api/allocations/:id/refund-preview`
+- `POST /api/allocations/:id/clawback` (manual clawback, same refund service)
+
+Finance UI: `/finance/refunds` (Expiry & Clawback) and `/finance/mcc` (MCC Management).
+
+### MCC catalogue
+`mcc_catalog` contains a comprehensive public ISO 18245-style reference (981 records), not an official Visa/Mastercard/RBI/NPCI list. Finance can search, filter, create, edit, deactivate and import CSV/Excel records. Official network files can be imported when licensed. MCC master edits never change merchant-specific MCC records.
+
+### Tests
+
+```powershell
+cd backend
+npm test
+```
+
+See `docs/IMPLEMENTATION_STATUS.md` for completed work, limitations and test results.
+
+## 6. Merchant Verification, Rule Limits & Financial Reconciliation
+
+- Payment authorization now accepts `merchantId` / `merchantVpa` (or a raw UPI `qrPayload`) instead of trusting a client-supplied MCC. The backend resolves the merchant from `merchant_registry` and uses its verified MCC.
+- The bundled merchant registry is a **development mock**; it is not NPCI, RBI or acquiring-bank verification.
+- Policy WHERE rules support allow-list and block-list MCC modes. Optional `limits.perTransactionInr`, `limits.dailyInr` and `limits.monthlyInr` are enforced by the existing Rule Engine.
+- `GET /api/reconciliation/financial` returns journal, allocation and wallet integrity findings for Finance.
+- Finance pages: `/finance/mcc` (MCC Management), `/finance/refunds` (Expiry & Clawback).
+
+See `docs/CORE_IMPLEMENTATION_STATUS.md`, `docs/FINANCIAL_RECONCILIATION_REPORT.md`, `docs/TESTING_REPORT.md` and `docs/EXTERNAL_INTEGRATION_LIMITATIONS.md`.
+
+## 7. Escrow Agreement Lifecycle
+
+Escrow agreements now use a validated lifecycle: vendor acceptance ? Treasury funding ? milestone submission ? maker-checker release ? dispute/refund where needed.
+
+Key endpoints (Org Admin / Finance unless noted):
+- `POST /api/escrows` – create agreement (no funds move yet)
+- `POST /api/escrows/:id/vendor-response` – vendor accepts/rejects
+- `POST /api/escrows/:id/fund` – simulated Treasury funding
+- `POST /api/escrows/milestones/:milestoneId/release-request` – vendor/finance requests release
+- `POST /api/escrows/release-requests/:id/decision` – approve/reject
+- `POST /api/escrows/release-requests/:id/execute` – execute approved release
+- `POST /api/escrows/:id/disputes` – raise dispute
+- `POST /api/escrows/disputes/:id/resolve` – resolve dispute
+- `POST /api/escrows/:id/refunds` – request refund
+- `POST /api/escrows/refunds/:id/approve` / `execute`
+- `POST /api/escrows/:id/documents` – upload document (base64, max 2 MB)
+
+External escrow custody is fail-closed until an authorised provider is configured. The internal flow is clearly a simulated e? ledger.
+
+See `docs/ESCROW_IMPLEMENTATION_STATUS.md`.

@@ -23,6 +23,7 @@ import { hashPassword } from '../utils/crypto.js';
 import { computeAuditEntryHash, computeRulesHash } from '../utils/hash.js';
 import { addDaysIso } from '../utils/rulesEngine.js';
 import { clearAllTables } from './schema.js';
+import { MCC_CATALOG_SEED } from './mccCatalogData.js';
 
 export const SEED_PLANS: Plan[] = [
   {
@@ -67,6 +68,8 @@ export function seedReferenceData(db: Database.Database): void {
     ['locale', 'en-IN'],
     ['otpExpirySeconds', '300'],
     ['otpLength', '6'],
+    ['otpResendCooldownSeconds', '30'],
+    ['otpMaxAttempts', '5'],
     ['sessionTtlDays', '7'],
     ['passwordResetExpiryMinutes', '30'],
     ['expiringSoonThresholdDays', '7'],
@@ -87,19 +90,23 @@ export function seedReferenceData(db: Database.Database): void {
   ];
   for (const [key, val] of defaultSettings) insertSetting.run(key, val);
 
-  const existingMcc = db.prepare('SELECT COUNT(*) AS count FROM mcc_catalog').get() as { count: number };
-  if (existingMcc.count === 0) {
-    const insertMcc = db.prepare('INSERT INTO mcc_catalog (code, label) VALUES (?, ?)');
-    const mccs = [
-      ['4511', 'Airlines & Air Carriers (IndiGo, Air India)'],
-      ['7011', 'Hotels, Resorts & Lodging (Taj, Marriott)'],
-      ['4121', 'Taxicabs & Ride-Sharing (Uber, Ola)'],
-      ['5812', 'Eating Places & Restaurants'],
-      ['5999', 'Office Supplies & Misc Retail'],
-      ['7372', 'Cloud & SaaS Subscriptions'],
-    ];
-    for (const [code, label] of mccs) insertMcc.run(code, label);
-  }
+  // Merge the comprehensive MCC reference without overwriting Finance edits.
+  // Rows edited through the MCC Management screen have a non-empty updated_at
+  // and are left untouched by the seed.
+  const upsertMcc = db.prepare(`
+    INSERT INTO mcc_catalog (code, label, category, description, examples, status, source, updated_at)
+    VALUES (@code, @label, @category, @description, @examples, @status, @source, @updatedAt)
+    ON CONFLICT(code) DO UPDATE SET
+      label = excluded.label,
+      category = excluded.category,
+      description = excluded.description,
+      examples = excluded.examples,
+      status = excluded.status,
+      source = excluded.source,
+      updated_at = excluded.updated_at
+    WHERE mcc_catalog.updated_at = ''
+  `);
+  for (const mcc of MCC_CATALOG_SEED) upsertMcc.run(mcc);
 
   const insertLoc = db.prepare('INSERT OR IGNORE INTO location_options (name, sort_order, is_outside_geofence) VALUES (?, ?, ?)');
   const locs: Array<[string, number, number]> = [
@@ -178,6 +185,39 @@ export function seedReferenceData(db: Database.Database): void {
       ['qr-uber', 'Uber India Business', '4121', 'Bengaluru', 780],
     ];
     for (const row of qrs) insertQr.run(...row);
+  }
+
+  // Development-only merchant registry. This is NOT live NPCI/bank verification.
+  const mockMerchants = db
+    .prepare('SELECT id, merchant_name, mcc FROM demo_qr_merchants ORDER BY rowid ASC')
+    .all() as Array<{ id: string; merchant_name: string; mcc: string }>;
+  const upsertMerchant = db.prepare(`
+    INSERT INTO merchant_registry (
+      id, org_id, merchant_name, merchant_vpa, merchant_identifier, acquiring_provider,
+      verified_mcc, verification_status, verification_source, verified_at, created_at, updated_at
+    ) VALUES (?, NULL, ?, ?, ?, ?, ?, 'VERIFIED', ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      merchant_name = excluded.merchant_name,
+      merchant_vpa = excluded.merchant_vpa,
+      verified_mcc = excluded.verified_mcc,
+      updated_at = excluded.updated_at
+    WHERE merchant_registry.verification_source LIKE 'Development mock%'
+  `);
+  const merchantSeedNow = new Date().toISOString();
+  for (const m of mockMerchants) {
+    const slug = m.id.replace(/^qr-/, '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+    upsertMerchant.run(
+      m.id,
+      m.merchant_name,
+      `${slug || m.id}@rupeevault.mock`,
+      `MOCK-${m.id.toUpperCase()}`,
+      'Rupee Vault Mock Acquirer (development only)',
+      m.mcc,
+      'Development mock registry (not live NPCI/bank verification)',
+      merchantSeedNow,
+      merchantSeedNow,
+      merchantSeedNow
+    );
   }
 
   const existingDocs = db.prepare('SELECT COUNT(*) AS count FROM reason_code_docs').get() as { count: number };
@@ -278,12 +318,15 @@ export function seedReferenceData(db: Database.Database): void {
     ['/platform/tickets', 'Ticket Tracking', 'Platform Control', ['super_admin'], 'Ticket'],
     ['/platform/audit-log', 'Platform Audit Log', 'Platform Control', ['super_admin'], 'ShieldCheck'],
     ['/finance/dashboard', 'Treasury Command', 'Treasury & Rules', ['org_admin', 'finance'], 'Landmark'],
+    ['/finance/mcc', 'MCC Management', 'Treasury & Rules', ['org_admin', 'finance'], 'Grid3X3'],
+    ['/finance/refunds', 'Expiry & Clawback', 'Treasury & Rules', ['org_admin', 'finance'], 'Undo2'],
     ['/finance/treasury', 'Treasury & Wallets', 'Treasury & Rules', ['org_admin', 'finance'], 'Vault'],
     ['/finance/allocations', 'Tagged Allocations', 'Treasury & Rules', ['org_admin', 'finance'], 'Tags'],
     ['/org/dashboard', 'Org & Finance Hub', 'Organisation Controls', ['org_admin', 'finance'], 'LayoutDashboard'],
     ['/org/users', 'Users', 'Organisation Controls', ['org_admin', 'finance'], 'Users'],
     ['/org/policies', 'Budget Policies', 'Organisation Controls', ['org_admin', 'finance'], 'FileCheck2'],
     ['/org/policies/new', 'Rule Engine', 'Organisation Controls', ['org_admin', 'finance'], 'PlusCircle'],
+    ['/app/subscription', 'Subscription & Billing', 'Organisation Controls', ['org_admin', 'finance'], 'CreditCard'],
     ['/finance/expense-reports', 'Expense Reports', 'Organisation Controls', ['org_admin', 'finance'], 'ReceiptText'],
     ['/finance/bills', 'Company Bills', 'Payables & Escrows', ['org_admin', 'finance'], 'CreditCard'],
     ['/finance/vendors', 'Vendors Master', 'Payables & Escrows', ['org_admin', 'finance'], 'Store'],
@@ -309,7 +352,6 @@ export function seedReferenceData(db: Database.Database): void {
     ['/app/notifications', 'Notifications', 'Governance & System', ['super_admin', 'org_admin', 'finance', 'employee', 'vendor'], 'Bell'],
     ['/app/profile', 'Profile & Security', 'Governance & System', ['super_admin', 'org_admin', 'finance', 'employee', 'vendor'], 'UserCog'],
     ['/app/settings', 'Settings', 'Governance & System', ['super_admin', 'org_admin', 'finance', 'employee', 'vendor'], 'Settings'],
-    ['/app/help', 'Help & Shortcuts', 'Governance & System', ['super_admin', 'org_admin', 'finance', 'employee', 'vendor'], 'HelpCircle'],
   ];
   navRows.forEach(([path, label, section, rolesList, iconName], idx) =>
     insertNav.run(path, label, section, JSON.stringify(rolesList), iconName, idx)
@@ -690,8 +732,10 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
 
     const wallets: Wallet[] = [
       { id: 'wal-treasury', orgId: 'org-acme', ownerType: 'treasury', ownerId: 'org-acme', ownerName: 'Acme Master e₹ Treasury', rail: 'e₹-W', balanceInr: 2450000, frozen: false, externalRef: 'HDFC-CBDC-W-9901' },
+      { id: 'wal-treasury-bharat', orgId: 'org-bharat', ownerType: 'treasury', ownerId: 'org-bharat', ownerName: 'Bharat Logistics Master e₹ Treasury', rail: 'e₹-W', balanceInr: 0, frozen: false, externalRef: 'ICICI-CBDC-W-BHARAT' },
+      { id: 'wal-treasury-zenith', orgId: 'org-zenith', ownerType: 'treasury', ownerId: 'org-zenith', ownerName: 'Zenith Retail Master e₹ Treasury', rail: 'e₹-W', balanceInr: 0, frozen: false, externalRef: 'AXIS-CBDC-W-ZENITH' },
       { id: 'wal-e102', orgId: 'org-acme', ownerType: 'employee', ownerId: 'E-102', ownerName: 'Vikram Mehta (E-102)', rail: 'e₹-R', balanceInr: 11250, frozen: false, externalRef: 'SBI-CBDC-R-1024' },
-      { id: 'wal-e105', orgId: 'org-acme', ownerType: 'employee', ownerId: 'E-105', ownerName: 'Ananya Iyer (E-105)', rail: 'e₹-R', balanceInr: 8500, frozen: false, externalRef: 'ICICI-CBDC-R-1059' },
+      { id: 'wal-e105', orgId: 'org-acme', ownerType: 'employee', ownerId: 'E-105', ownerName: 'Ananya Iyer (E-105)', rail: 'e₹-R', balanceInr: 10000, frozen: false, externalRef: 'ICICI-CBDC-R-1059' },
       { id: 'wal-escrow', orgId: 'org-acme', ownerType: 'escrow', ownerId: 'org-acme', ownerName: 'Acme Milestone Escrow Vault', rail: 'e₹-W', balanceInr: 250000, frozen: false, externalRef: 'AXIS-CBDC-ESC-7712' },
       { id: 'wal-ven01', orgId: 'org-acme', ownerType: 'vendor', ownerId: 'ven-01', ownerName: 'CloudScale Systems Pvt Ltd', rail: 'e₹-R', balanceInr: 150000, frozen: false, externalRef: 'KOTAK-CBDC-V-3310' },
     ];
@@ -722,6 +766,19 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
         frozen: w.frozen ? 1 : 0,
       });
     }
+    // Seeded demo organisations are already provisioned with Treasury wallets.
+    db.prepare(`
+      UPDATE orgs SET
+        kyb_status = 'verified',
+        kyb_pan = COALESCE(kyb_pan, 'AABCA9482K'),
+        kyb_signatory_name = COALESCE(kyb_signatory_name, 'Meera Deshmukh'),
+        bank_account_holder_name = COALESCE(bank_account_holder_name, name),
+        bank_name = COALESCE(bank_name, 'HDFC Bank'),
+        bank_account_masked = COALESCE(bank_account_masked, 'XXXX-XXXX-9901'),
+        bank_ifsc = COALESCE(bank_ifsc, 'HDFC0000001'),
+        kyb_verified_at = COALESCE(kyb_verified_at, ?)
+      WHERE id IN ('org-acme', 'org-bharat', 'org-zenith')
+    `).run(now);
 
     const travelRules: PolicyRules = {
       who: { userIds: ['E-102', 'E-105'], vendorIds: [], requireKyc: true },
@@ -734,7 +791,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
       trigger: { type: 'none', requiresProof: true },
       onExpiry: 'refund_to_treasury',
     };
-    const travelHash = computeRulesHash(travelRules, 15000);
+    const travelHash = computeRulesHash(travelRules, 25000);
 
     const opsRules: PolicyRules = {
       who: { userIds: ['E-105'], vendorIds: [], requireKyc: true },
@@ -760,7 +817,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
         orgId: 'org-acme',
         name: 'Q4 Domestic Client Travel (e₹)',
         description: 'Flights, hotels, and cabs for enterprise field sales with automatic 30-day treasury sweep.',
-        budgetInr: 15000,
+        budgetInr: 25000,
         spentInr: 3750,
         status: 'active',
         suspended: false,
@@ -771,7 +828,7 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
         versions: [
           {
             version: 1,
-            budgetInr: 15000,
+            budgetInr: 25000,
             rulesHash: travelHash,
             summary: 'Initial Q4 travel guardrail (MCC 4511/7011/4121, Pan-India).',
             changedBy: 'Meera Deshmukh',
@@ -864,15 +921,28 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
     }
 
     const allocations: Allocation[] = [
-      { id: 'alloc-e102-q4', orgId: 'org-acme', policyId: 'pol-travel-q4', policyName: 'Q4 Domestic Client Travel (e₹)', walletId: 'wal-e102', assigneeId: 'E-102', assigneeName: 'Vikram Mehta', amountInr: 15000, remainingInr: 11250, expiresAt: addDaysIso(20), autoRefundScheduled: true, rulesHash: travelHash, status: 'active' },
-      { id: 'alloc-e105-q4', orgId: 'org-acme', policyId: 'pol-travel-q4', policyName: 'Q4 Domestic Client Travel (e₹)', walletId: 'wal-e105', assigneeId: 'E-105', assigneeName: 'Ananya Iyer', amountInr: 10000, remainingInr: 8500, expiresAt: addDaysIso(5), autoRefundScheduled: true, rulesHash: travelHash, status: 'active' },
+      { id: 'alloc-e102-q4', orgId: 'org-acme', policyId: 'pol-travel-q4', policyName: 'Q4 Domestic Client Travel (e₹)', walletId: 'wal-e102', treasuryWalletId: 'wal-treasury', assigneeId: 'E-102', assigneeName: 'Vikram Mehta', amountInr: 15000, spentInr: 3750, reservedInr: 0, refundedInr: 0, remainingInr: 11250, expiresAt: addDaysIso(20), autoRefundScheduled: true, rulesHash: travelHash, status: 'active', refundStatus: 'PENDING' },
+      { id: 'alloc-e105-q4', orgId: 'org-acme', policyId: 'pol-travel-q4', policyName: 'Q4 Domestic Client Travel (e₹)', walletId: 'wal-e105', treasuryWalletId: 'wal-treasury', assigneeId: 'E-105', assigneeName: 'Ananya Iyer', amountInr: 10000, remainingInr: 10000, spentInr: 0, reservedInr: 0, refundedInr: 0, expiresAt: addDaysIso(5), autoRefundScheduled: true, rulesHash: travelHash, status: 'active', refundStatus: 'PENDING' },
     ];
     const insertAlloc = db.prepare(`
-      INSERT INTO allocations (id, org_id, policy_id, policy_name, wallet_id, assignee_id, assignee_name, amount_inr, remaining_inr, expires_at, auto_refund_scheduled, rules_hash, status)
-      VALUES (@id, @orgId, @policyId, @policyName, @walletId, @assigneeId, @assigneeName, @amountInr, @remainingInr, @expiresAt, @autoRefundScheduled, @rulesHash, @status)
+      INSERT INTO allocations (
+        id, org_id, policy_id, policy_name, wallet_id, treasury_wallet_id, assignee_id, assignee_name,
+        amount_inr, spent_inr, reserved_inr, refunded_inr, remaining_inr, expires_at,
+        auto_refund_scheduled, rules_hash, status, refund_status, created_at, updated_at
+      )
+      VALUES (
+        @id, @orgId, @policyId, @policyName, @walletId, @treasuryWalletId, @assigneeId, @assigneeName,
+        @amountInr, @spentInr, @reservedInr, @refundedInr, @remainingInr, @expiresAt,
+        @autoRefundScheduled, @rulesHash, @status, @refundStatus, @createdAt, @updatedAt
+      )
     `);
     for (const a of allocations) {
-      insertAlloc.run({ ...a, autoRefundScheduled: a.autoRefundScheduled ? 1 : 0 });
+      insertAlloc.run({
+        ...a,
+        autoRefundScheduled: a.autoRefundScheduled ? 1 : 0,
+        createdAt: addDaysIso(-10),
+        updatedAt: addDaysIso(-1),
+      });
     }
 
     const bills: CompanyBill[] = [
@@ -1032,7 +1102,11 @@ export function seedDatabase(db: Database.Database, options: { forceReset?: bool
           { rule: 'WHEN', passed: true, detail: 'Expiry trigger reached' },
           { rule: 'TRIGGER', passed: true, detail: 'onExpiry: refund_to_treasury executed' },
         ],
-        erpSyncStatus: 'synced', idempotencyKey: 'idem-seed-0005', timestamp: addDaysIso(-6), ledgerLines: [],
+        erpSyncStatus: 'synced', idempotencyKey: 'idem-seed-0005', timestamp: addDaysIso(-6),
+        ledgerLines: [
+          { id: 'll-11', accountCode: '1101', accountName: 'Master e₹ Wholesale Treasury (e₹-W)', debitInr: 4200, creditInr: 0 },
+          { id: 'll-12', accountCode: '1102', accountName: 'Employee Tagged e₹ Wallet', debitInr: 0, creditInr: 4200 },
+        ],
       },
     ];
 

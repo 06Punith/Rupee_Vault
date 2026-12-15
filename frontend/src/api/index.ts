@@ -2,13 +2,19 @@ import { PublicLandingData, PublicRulePreview, useAuthStore, useDbStore, usePubl
 import {
   AccountBalance,
   Allocation,
+  AllocationRefund,
   AuditLogEntry,
   CompanyBill,
   DeploymentTier,
   ErpEvent,
   ErpIntegration,
   Escrow,
+  EscrowDocument,
+  EscrowRefund,
+  EscrowReleaseRequest,
+  EscrowStatusHistory,
   ExpenseReceipt,
+  MccCatalogItem,
   NotificationItem,
   Organisation,
   Plan,
@@ -22,6 +28,7 @@ import {
   RoleDefinition,
   SavedTableView,
   SubscriptionOrder,
+  SubscriptionReceipt,
   SupportTicket,
   SupportTicketPriority,
   SupportTicketStatus,
@@ -107,8 +114,16 @@ export async function fetchPublicAuthOptions(): Promise<{
 export async function requestLoginOtp(params: {
   email: string;
   password: string;
-  orgId: string;
-}): Promise<{ data: { challengeId: string; expiresInSeconds: number; simulatedOtp?: string } }> {
+  orgId?: string;
+}): Promise<{
+  data: {
+    challengeId: string;
+    expiresInSeconds: number;
+    resendAfterSeconds?: number;
+    maskedEmail?: string;
+    otpLength?: number;
+  };
+}> {
   return apiRequest('/auth/request-otp', {
     method: 'POST',
     body: JSON.stringify(params),
@@ -118,9 +133,9 @@ export async function requestLoginOtp(params: {
 export async function loginWithApi(params: {
   email: string;
   password: string;
-  orgId: string;
+  orgId?: string;
   otp: string;
-  challengeId?: string;
+  challengeId: string;
 }): Promise<{ data: { user: User; orgId: string; token: string; redirectUrl?: string } }> {
   const res = await apiRequest<{ data: { user: User; orgId: string; token: string; redirectUrl?: string } }>('/auth/login', {
     method: 'POST',
@@ -131,9 +146,29 @@ export async function loginWithApi(params: {
   return res;
 }
 
+export async function superAdminRequestOtp(params: {
+  username: string;
+  password: string;
+}): Promise<{
+  data: {
+    challengeId: string;
+    expiresInSeconds: number;
+    resendAfterSeconds?: number;
+    maskedEmail?: string;
+    otpLength?: number;
+  };
+}> {
+  return apiRequest('/auth/super-admin/request-otp', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
 export async function superAdminLoginWithApi(params: {
   username: string;
   password: string;
+  otp: string;
+  challengeId: string;
 }): Promise<{ data: { user: User; orgId: string; token: string; redirectUrl?: string } }> {
   const res = await apiRequest<{ data: { user: User; orgId: string; token: string; redirectUrl?: string } }>(
     '/auth/super-admin/login',
@@ -222,14 +257,14 @@ export async function verifyOnboardingPayment(params: {
   token: string;
   user: User;
   org: Organisation;
-  wallet: Wallet;
+  wallet: Wallet | null;
   redirectUrl: string;
 }> {
   const res = await apiRequest<{
     token: string;
     user: User;
     org: Organisation;
-    wallet: Wallet;
+    wallet: Wallet | null;
     redirectUrl: string;
   }>('/onboarding/verify-payment', {
     method: 'POST',
@@ -238,6 +273,61 @@ export async function verifyOnboardingPayment(params: {
   useAuthStore.getState().loginAsUser(res.user.id, res.org.id, res.token);
   await refreshStore();
   return res;
+}
+
+export async function setupOrgKybWallet(params: {
+  orgId?: string;
+  pan: string;
+  cin?: string;
+  signatoryName: string;
+  bankAccountHolderName: string;
+  bankName: string;
+  bankAccountNumber: string;
+  bankIfsc: string;
+  pin: string;
+  confirmPin: string;
+}): Promise<{ data: { org: Organisation; wallet: Wallet } }> {
+  const res = await apiRequest<{ data: { org: Organisation; wallet: Wallet } }>('/org/kyb-wallet/setup', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  await refreshStore();
+  await fetchWallets();
+  return res;
+}
+
+export async function fetchSubscriptionBillingHistory(orgId?: string): Promise<{ data: SubscriptionReceipt[] }> {
+  const suffix = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
+  return apiRequest(`/subscriptions/billing-history${suffix}`);
+}
+
+export async function fetchSubscriptionReceipt(receiptId: string): Promise<{ data: SubscriptionReceipt }> {
+  return apiRequest(`/subscriptions/receipts/${encodeURIComponent(receiptId)}`);
+}
+
+export async function downloadSubscriptionReceipt(
+  receiptId: string
+): Promise<{ blob: Blob; fileName: string }> {
+  const { token } = useAuthStore.getState();
+  const res = await fetch(`${API_BASE}/subscriptions/receipts/${encodeURIComponent(receiptId)}/download`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}));
+    throw new Error(payload?.error || `Receipt download failed (${res.status})`);
+  }
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return {
+    blob: await res.blob(),
+    fileName: match?.[1] || `receipt-${receiptId}.pdf`,
+  };
+}
+
+export async function resendSubscriptionReceipt(
+  receiptId: string
+): Promise<{ data: { sent: boolean; error: string | null } }> {
+  return apiRequest(`/subscriptions/receipts/${encodeURIComponent(receiptId)}/resend`, { method: 'POST' });
 }
 
 // ============================================================================
@@ -727,7 +817,8 @@ export async function verifyTreasuryTopup(params: {
 export async function createAllocation(params: {
   orgId: string;
   policyId: string;
-  walletId: string;
+  walletId?: string;
+  employeeId?: string;
   amountInr: number;
   expiresAt: string;
 }): Promise<{ data: Allocation }> {
@@ -740,13 +831,150 @@ export async function createAllocation(params: {
   return res;
 }
 
-export async function clawbackAllocation(allocationId: string): Promise<{ data: { clawedBackInr: number } }> {
-  const res = await apiRequest<{ data: { clawedBackInr: number } }>(`/allocations/${allocationId}/clawback`, {
+export async function clawbackAllocation(allocationId: string): Promise<{
+  data: {
+    clawedBackInr: number;
+    status?: string;
+    refund?: AllocationRefund | null;
+    transactionId?: string | null;
+    journalReference?: string | null;
+    message?: string;
+  };
+}> {
+  const res = await apiRequest<{
+    data: {
+      clawedBackInr: number;
+      status?: string;
+      refund?: AllocationRefund | null;
+      transactionId?: string | null;
+      journalReference?: string | null;
+      message?: string;
+    };
+  }>(`/allocations/${allocationId}/clawback`, {
     method: 'POST',
   });
   await refreshStore();
   await fetchWallets();
   return res;
+}
+
+export interface RefundSummaryData {
+  totalAllocatedInr: number;
+  totalSpentInr: number;
+  totalRecoveredInr: number;
+  pendingRefunds: number;
+  failedRefunds: number;
+  awaitingExpiryProcessing: number;
+  reconciliationRequired: number;
+  completedRefunds: number;
+  zeroBalanceRefunds: number;
+}
+
+export interface RefundPreviewData {
+  allocationId: string;
+  orgId: string;
+  employeeId: string;
+  employeeName: string;
+  policyId: string;
+  policyName: string;
+  employeeWalletId: string;
+  treasuryWalletId: string | null;
+  allocatedInr: number;
+  spentInr: number;
+  reservedInr: number;
+  refundedInr: number;
+  remainingInr: number;
+  refundableInr: number;
+  allocationExpiry: string;
+  policyExpiry: string;
+  effectiveExpiry: string | null;
+  expired: boolean;
+  refundStatus: string | null;
+  refund?: AllocationRefund | null;
+}
+
+export async function fetchRefunds(params: {
+  status?: string;
+  employeeId?: string;
+  policyId?: string;
+  treasuryWalletId?: string;
+  from?: string;
+  to?: string;
+} = {}): Promise<{ data: AllocationRefund[] }> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value);
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  return apiRequest(`/refunds${suffix}`);
+}
+
+export async function fetchRefundSummary(): Promise<{ data: RefundSummaryData }> {
+  return apiRequest('/refunds/summary');
+}
+
+export async function fetchRefundById(refundId: string): Promise<{ data: AllocationRefund }> {
+  return apiRequest(`/refunds/${refundId}`);
+}
+
+export async function retryAllocationRefund(refundId: string): Promise<{
+  data: {
+    refund: AllocationRefund | null;
+    status: string;
+    refundAmountInr: number;
+    transactionId?: string | null;
+    journalReference?: string | null;
+    message?: string;
+  };
+}> {
+  const res = await apiRequest<{
+    data: {
+      refund: AllocationRefund | null;
+      status: string;
+      refundAmountInr: number;
+      transactionId?: string | null;
+      journalReference?: string | null;
+      message?: string;
+    };
+  }>(`/refunds/${refundId}/retry`, { method: 'POST' });
+  await refreshStore();
+  return res;
+}
+
+export async function fetchAllocationRefundPreview(allocationId: string): Promise<{ data: RefundPreviewData }> {
+  return apiRequest(`/allocations/${allocationId}/refund-preview`);
+}
+
+export interface FinancialReconciliationFinding {
+  id: string;
+  severity: 'critical' | 'warning' | 'info';
+  category: string;
+  message: string;
+  entityType: string;
+  entityId: string;
+  amountInr?: number;
+  recommendedAction: string;
+}
+
+export interface FinancialReconciliationReport {
+  generatedAt: string;
+  summary: {
+    findings: number;
+    critical: number;
+    warning: number;
+    info: number;
+    journalTransactionsChecked: number;
+    unbalancedJournals: number;
+    orphanJournalLines: number;
+    transactionsMissingJournals: number;
+    allocationMismatches: number;
+    walletAccountingMismatches: number;
+  };
+  findings: FinancialReconciliationFinding[];
+}
+
+export async function fetchFinancialReconciliation(): Promise<{ data: FinancialReconciliationReport }> {
+  return apiRequest('/reconciliation/financial');
 }
 
 export async function payCompanyBill(billId: string): Promise<{ data: CompanyBill }> {
@@ -774,7 +1002,22 @@ export async function createEscrow(params: {
   title: string;
   vendorId: string;
   expiryDate: string;
-  milestones: Array<{ title: string; amountInr: number; dueDate: string }>;
+  description?: string;
+  projectDetails?: string;
+  startDate?: string;
+  completionDate?: string;
+  depositDeadline?: string;
+  paymentConditions?: string;
+  disputeResolutionConditions?: string;
+  draft?: boolean;
+  milestones: Array<{
+    title: string;
+    amountInr: number;
+    dueDate: string;
+    percentage?: number;
+    completionRequirements?: string;
+    requiredDocuments?: string;
+  }>;
 }): Promise<{ data: Escrow }> {
   const res = await apiRequest<{ data: Escrow }>('/escrows', {
     method: 'POST',
@@ -782,6 +1025,186 @@ export async function createEscrow(params: {
   });
   await refreshStore();
   return res;
+}
+
+export async function updateEscrowAgreement(
+  escrowId: string,
+  params: Partial<{
+    title: string;
+    description: string;
+    projectDetails: string;
+    startDate: string;
+    completionDate: string;
+    depositDeadline: string;
+    paymentConditions: string;
+    disputeResolutionConditions: string;
+    expiryDate: string;
+    milestones: Array<{
+      title: string;
+      amountInr: number;
+      dueDate?: string;
+      percentage?: number;
+      completionRequirements?: string;
+      requiredDocuments?: string;
+    }>;
+  }>
+): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/${escrowId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(params),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function submitEscrowAgreement(escrowId: string): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/${escrowId}/submit`, { method: 'POST' });
+  await refreshStore();
+  return res;
+}
+
+export async function cancelEscrowAgreement(escrowId: string, reason: string): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/${escrowId}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function fetchEscrowReleaseRequests(escrowId: string): Promise<{ data: EscrowReleaseRequest[] }> {
+  return apiRequest(`/escrows/${escrowId}/release-requests`);
+}
+
+export async function fetchEscrowRefunds(escrowId: string): Promise<{ data: EscrowRefund[] }> {
+  return apiRequest(`/escrows/${escrowId}/refunds`);
+}
+
+export async function respondEscrowAgreement(
+  escrowId: string,
+  accept: boolean,
+  reason?: string
+): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/${escrowId}/vendor-response`, {
+    method: 'POST',
+    body: JSON.stringify({ accept, reason }),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function fundEscrowAgreement(
+  escrowId: string,
+  mode: 'SIMULATED' | 'EXTERNAL' = 'SIMULATED'
+): Promise<{ data: { escrow: Escrow; alreadyProcessed?: boolean } }> {
+  const res = await apiRequest<{ data: { escrow: Escrow; alreadyProcessed?: boolean } }>(`/escrows/${escrowId}/fund`, {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function requestEscrowRelease(milestoneId: string): Promise<{ data: EscrowReleaseRequest }> {
+  const res = await apiRequest<{ data: EscrowReleaseRequest }>(`/escrows/milestones/${milestoneId}/release-request`, {
+    method: 'POST',
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function decideEscrowRelease(
+  requestId: string,
+  decision: 'APPROVED' | 'REJECTED',
+  reason?: string
+): Promise<{ data: EscrowReleaseRequest }> {
+  const res = await apiRequest<{ data: EscrowReleaseRequest }>(`/escrows/release-requests/${requestId}/decision`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, reason }),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function executeEscrowRelease(requestId: string): Promise<{ data: { releasedInr: number; transactionId: string; voucherNo: string } }> {
+  const res = await apiRequest<{ data: { releasedInr: number; transactionId: string; voucherNo: string } }>(
+    `/escrows/release-requests/${requestId}/execute`,
+    { method: 'POST' }
+  );
+  await refreshStore();
+  return res;
+}
+
+export async function requestEscrowRefund(
+  escrowId: string,
+  amountInr: number,
+  reason: string
+): Promise<{ data: EscrowRefund }> {
+  const res = await apiRequest<{ data: EscrowRefund }>(`/escrows/${escrowId}/refunds`, {
+    method: 'POST',
+    body: JSON.stringify({ amountInr, reason }),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function approveEscrowRefundRequest(refundId: string): Promise<{ data: EscrowRefund }> {
+  const res = await apiRequest<{ data: EscrowRefund }>(`/escrows/refunds/${refundId}/approve`, { method: 'POST' });
+  await refreshStore();
+  return res;
+}
+
+export async function executeEscrowRefundRequest(
+  refundId: string
+): Promise<{ data: { refundedInr: number; transactionId: string; voucherNo: string } }> {
+  const res = await apiRequest<{ data: { refundedInr: number; transactionId: string; voucherNo: string } }>(
+    `/escrows/refunds/${refundId}/execute`,
+    { method: 'POST' }
+  );
+  await refreshStore();
+  return res;
+}
+
+export async function createEscrowDispute(
+  escrowId: string,
+  params: { category?: string; description?: string; reason?: string }
+): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/${escrowId}/disputes`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function resolveEscrowDisputeById(
+  disputeId: string,
+  params: { resolution: string; reason: string; nextStatus?: 'IN_PROGRESS' | 'PARTIALLY_RELEASED' | 'REFUND_PENDING' }
+): Promise<{ data: Escrow }> {
+  const res = await apiRequest<{ data: Escrow }>(`/escrows/disputes/${disputeId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function uploadEscrowDocument(
+  escrowId: string,
+  params: { category: string; fileName: string; mimeType: string; contentBase64: string }
+): Promise<{ data: EscrowDocument }> {
+  return apiRequest(`/escrows/${escrowId}/documents`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function fetchEscrowDocuments(escrowId: string): Promise<{ data: EscrowDocument[] }> {
+  return apiRequest(`/escrows/${escrowId}/documents`);
+}
+
+export async function fetchEscrowStatusHistory(escrowId: string): Promise<{ data: EscrowStatusHistory[] }> {
+  return apiRequest(`/escrows/${escrowId}/status-history`);
 }
 
 export async function freezeEscrowDispute(escrowId: string): Promise<{ data: Escrow }> {
@@ -800,10 +1223,13 @@ export async function resolveEscrowDispute(escrowId: string): Promise<{ data: Es
   return res;
 }
 
-export async function verifyMilestone(milestoneId: string): Promise<{ data: { releasedInr: number } }> {
-  const res = await apiRequest<{ data: { releasedInr: number } }>(`/escrows/milestones/${milestoneId}/verify`, {
-    method: 'POST',
-  });
+export async function verifyMilestone(milestoneId: string): Promise<{
+  data: { releasedInr: number; pendingApproval?: boolean; message?: string; requestId?: string };
+}> {
+  const res = await apiRequest<{ data: { releasedInr: number; pendingApproval?: boolean; message?: string; requestId?: string } }>(
+    `/escrows/milestones/${milestoneId}/verify`,
+    { method: 'POST' }
+  );
   await refreshStore();
   return res;
 }
@@ -824,14 +1250,114 @@ export async function toggleReconciliationItem(itemId: string): Promise<{ data: 
   return res;
 }
 
+export interface MccCatalogPageData {
+  items: MccCatalogItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  categories: string[];
+  sources: string[];
+  lastUpdated: string | null;
+}
+
+export async function fetchMccCatalog(params: {
+  search?: string;
+  category?: string;
+  status?: string;
+  page?: number;
+  pageSize?: number;
+} = {}): Promise<{ data: MccCatalogPageData }> {
+  const query = new URLSearchParams();
+  if (params.search) query.set('search', params.search);
+  if (params.category) query.set('category', params.category);
+  if (params.status) query.set('status', params.status);
+  if (params.page) query.set('page', String(params.page));
+  if (params.pageSize) query.set('pageSize', String(params.pageSize));
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  return apiRequest(`/mcc-catalog${suffix}`);
+}
+
+export async function createMccCatalogItem(input: {
+  code: string;
+  label: string;
+  category?: string;
+  description?: string;
+  examples?: string;
+  status?: 'active' | 'inactive';
+  source?: string;
+}): Promise<{ data: MccCatalogItem }> {
+  const res = await apiRequest<{ data: MccCatalogItem }>('/mcc-catalog', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function updateMccCatalogItem(
+  code: string,
+  input: {
+    label?: string;
+    category?: string;
+    description?: string;
+    examples?: string;
+    status?: 'active' | 'inactive';
+    source?: string;
+  }
+): Promise<{ data: MccCatalogItem }> {
+  const res = await apiRequest<{ data: MccCatalogItem }>(`/mcc-catalog/${encodeURIComponent(code)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+  await refreshStore();
+  return res;
+}
+
+export async function importMccCatalogRows(
+  rows: Array<{
+    code: string;
+    label: string;
+    category?: string;
+    description?: string;
+    examples?: string;
+    status?: 'active' | 'inactive';
+    source?: string;
+  }>,
+  source?: string,
+  fileName?: string
+): Promise<{ data: { inserted: number; updated: number; skipped: number } }> {
+  const res = await apiRequest<{ data: { inserted: number; updated: number; skipped: number } }>('/mcc-catalog/import', {
+    method: 'POST',
+    body: JSON.stringify({ rows, source, fileName }),
+  });
+  await refreshStore();
+  return res;
+}
+
 // ============================================================================
 // Employee & Vendor
 // ============================================================================
 
+export async function completeEmployeeKyc(params: {
+  pan: string;
+  aadhaarLast4?: string;
+  govtId?: string;
+  dob: string;
+}): Promise<{ data: { user: User; wallet: Wallet } }> {
+  return apiRequest('/employee/kyc/complete', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
 export async function authorizePayment(params: {
   allocationId: string;
-  merchantName: string;
-  mcc: string;
+  merchantId?: string;
+  merchantVpa?: string;
+  merchantName?: string;
+  qrMcc?: string;
+  qrPayload?: string;
+  triggerReference?: string;
   location: string;
   amountInr: number;
   idempotencyKey: string;

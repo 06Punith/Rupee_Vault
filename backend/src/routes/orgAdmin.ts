@@ -3,17 +3,19 @@ import { Router } from 'express';
 import { getDb } from '../db/connection.js';
 import {
   appendAuditLog,
-  ensureEmployeeSubWallet,
   getErpEvents,
   getErpIntegrations,
+  getOrgById,
   getPlatformSettings,
   getPolicies,
   getPolicyById,
   getReferenceData,
   getUsers,
+  mapOrgRow,
   mapUserRow,
   mapVendorRow,
   mapWalletRow,
+  provisionOrgTreasuryWallets,
 } from '../db/repository.js';
 import {
   HttpError,
@@ -27,6 +29,104 @@ import { hashPassword } from '../utils/crypto.js';
 import { computeRulesHash } from '../utils/hash.js';
 
 export const orgAdminRouter = Router();
+
+orgAdminRouter.post('/org/kyb-wallet/setup', (req, res, next) => {
+  try {
+    const db = getDb();
+    const ctx = resolveAuthContext(db, req);
+    const actor = ctx.user;
+    requireOrgAdminOrFinance(actor);
+    const {
+      orgId,
+      pan,
+      cin,
+      signatoryName,
+      bankAccountHolderName,
+      bankName,
+      bankAccountNumber,
+      bankIfsc,
+      pin,
+      confirmPin,
+    } = req.body as {
+      orgId?: string;
+      pan?: string;
+      cin?: string;
+      signatoryName?: string;
+      bankAccountHolderName?: string;
+      bankName?: string;
+      bankAccountNumber?: string;
+      bankIfsc?: string;
+      pin?: string;
+      confirmPin?: string;
+    };
+    const targetOrgId = actor.role === 'super_admin' && orgId ? orgId : ctx.orgId;
+    assertSameOrg(actor, targetOrgId, ctx.orgId);
+    const org = getOrgById(db, targetOrgId);
+    if (!org) throw new HttpError(404, 'Organisation not found.');
+
+    const cleanPan = (pan || '').trim().toUpperCase();
+    if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleanPan)) throw new HttpError(400, 'Valid KYB PAN is required.');
+    const cleanCin = (cin || '').trim().toUpperCase();
+    if (cleanCin && !/^[A-Z0-9]{21}$/.test(cleanCin)) throw new HttpError(400, 'CIN must be 21 characters when supplied.');
+    if (!signatoryName?.trim()) throw new HttpError(400, 'Authorised signatory name is required.');
+    if (!bankAccountHolderName?.trim()) throw new HttpError(400, 'Bank account holder name is required.');
+    if (!bankName?.trim()) throw new HttpError(400, 'Bank name is required.');
+    const accountNumber = (bankAccountNumber || '').replace(/\s+/g, '');
+    if (!/^\d{8,18}$/.test(accountNumber)) throw new HttpError(400, 'Bank account number must be 8-18 digits.');
+    const cleanIfsc = (bankIfsc || '').trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) throw new HttpError(400, 'Valid IFSC code is required.');
+    if (!/^\d{4,6}$/.test(pin || '')) throw new HttpError(400, 'Wallet PIN must be 4-6 digits.');
+    if (pin !== confirmPin) throw new HttpError(400, 'PIN and Confirm PIN do not match.');
+
+    const existingWallet = db
+      .prepare("SELECT * FROM wallets WHERE org_id = ? AND wallet_type = 'ORG_POOL' LIMIT 1")
+      .get(targetOrgId) as any;
+    if (org.kybStatus === 'verified' && existingWallet) {
+      throw new HttpError(409, 'KYB and Master Treasury wallet are already configured for this organisation.');
+    }
+
+    const now = new Date().toISOString();
+    const masked = `XXXX-XXXX-${accountNumber.slice(-4)}`;
+    const pinHash = hashPassword(pin!);
+    const result = db.transaction(() => {
+      const provisioned = provisionOrgTreasuryWallets(db, {
+        orgId: targetOrgId,
+        orgName: org.name,
+        pinHash,
+      });
+      const treasury = { id: provisioned.treasury.id };
+      db.prepare(`
+        UPDATE orgs SET kyb_status = 'verified', kyb_pan = ?, kyb_cin = ?, kyb_signatory_name = ?,
+          bank_account_holder_name = ?, bank_name = ?, bank_account_number = ?, bank_account_masked = ?,
+          bank_ifsc = ?, kyb_verified_at = ? WHERE id = ?
+      `).run(
+        cleanPan,
+        cleanCin || null,
+        signatoryName.trim(),
+        bankAccountHolderName.trim(),
+        bankName.trim(),
+        accountNumber,
+        masked,
+        cleanIfsc,
+        now,
+        targetOrgId
+      );
+      appendAuditLog(
+        db,
+        actor,
+        'ORG_KYB_WALLET_CONFIGURED',
+        `${org.name} • Bank ${masked} (${cleanIfsc}) • ORG_POOL ${treasury.id}`
+      );
+      return {
+        org: mapOrgRow(db.prepare('SELECT * FROM orgs WHERE id = ?').get(targetOrgId)),
+        wallet: mapWalletRow(db.prepare('SELECT * FROM wallets WHERE id = ?').get(treasury.id)),
+      };
+    })();
+    res.status(201).json({ data: result });
+  } catch (err) {
+    next(err);
+  }
+});
 
 function computeInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -162,12 +262,11 @@ orgAdminRouter.post('/users', (req, res, next) => {
       }
 
       const pwHash = hashPassword(initialPassword);
-      let createdWallet: ReturnType<typeof ensureEmployeeSubWallet> | null = null;
 
       db.transaction(() => {
         db.prepare(`
           INSERT INTO users (id, org_id, name, email, username, mobile_number, role, department, kyc_status, status, avatar_initials, two_factor_enabled, created_at, last_active_at, vendor_id, password_hash)
-          VALUES (?, ?, ?, ?, ?, ?, 'employee', ?, 'verified', 'active', ?, 0, ?, ?, NULL, ?)
+          VALUES (?, ?, ?, ?, ?, ?, 'employee', ?, 'pending', 'active', ?, 0, ?, ?, NULL, ?)
         `).run(
           cleanEmpId,
           targetOrgId,
@@ -182,21 +281,16 @@ orgAdminRouter.post('/users', (req, res, next) => {
           pwHash
         );
         db.prepare('UPDATE orgs SET active_users = active_users + 1 WHERE id = ?').run(targetOrgId);
-        createdWallet = ensureEmployeeSubWallet(db, {
-          orgId: targetOrgId,
-          userId: cleanEmpId,
-          userName: name.trim(),
-        });
         appendAuditLog(
           db,
           actor,
           'EMPLOYEE_REGISTERED',
-          `${name.trim()} (${cleanEmpId} • @${cleanUsername} • Wallet ${createdWallet.id})`
+          `${name.trim()} (${cleanEmpId} • @${cleanUsername} • Pending KYC)`
         );
       })();
 
       const row = db.prepare('SELECT * FROM users WHERE id = ?').get(cleanEmpId) as any;
-      res.status(201).json({ data: { ...mapUserRow(row), wallet: createdWallet } });
+      res.status(201).json({ data: { ...mapUserRow(row), wallet: null } });
       return;
     }
 
@@ -269,7 +363,7 @@ orgAdminRouter.post('/users/bulk', (req, res, next) => {
     db.transaction(() => {
       const insertStmt = db.prepare(`
         INSERT INTO users (id, org_id, name, email, role, department, kyc_status, status, avatar_initials, two_factor_enabled, last_active_at, vendor_id, password_hash)
-        VALUES (?, ?, ?, ?, ?, ?, 'verified', 'active', ?, 0, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, ?, ?, ?)
       `);
       items.forEach((p, idx) => {
         const safeRole = inviteableRoles.includes(p.role) ? p.role : defaultRole;
@@ -293,18 +387,12 @@ orgAdminRouter.post('/users/bulk', (req, res, next) => {
             p.email.trim(),
             safeRole,
             (p.department || settings.defaultDepartment).trim(),
+            safeRole === 'employee' ? 'pending' : 'verified',
             computeInitials(p.name),
             now,
             linkedVendorId,
             pwHash
           );
-          if (safeRole === 'employee') {
-            ensureEmployeeSubWallet(db, {
-              orgId: targetOrgId,
-              userId: id,
-              userName: p.name.trim(),
-            });
-          }
           createdIds.push(id);
         }
       });

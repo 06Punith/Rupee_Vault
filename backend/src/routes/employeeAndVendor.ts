@@ -3,10 +3,9 @@ import { getDb } from '../db/connection.js';
 import {
   adjustWalletBalance,
   appendAuditLog,
-  applyAccountDeltas,
   createUserSavedView,
   deleteUserSavedView,
-  getAccountNamesMap,
+  ensureEmployeeSubWallet,
   getAuditLogs,
   getEscrowById,
   getExpenseReceipts,
@@ -19,6 +18,7 @@ import {
   getUserPreferences,
   getUserSavedViews,
   mapExpenseReceiptRow,
+  mapUserRow,
   mapSupportTicketRow,
   upsertUserPreferences,
 } from '../db/repository.js';
@@ -32,14 +32,150 @@ import {
 import type { Allocation, Role } from '../types.js';
 import { verifyAuditChain } from '../utils/hash.js';
 import { evaluatePaymentRules } from '../utils/rulesEngine.js';
+import { verifyMerchant } from '../services/merchantRegistry.js';
+import { postJournal } from '../services/ledgerService.js';
+import { assertWalletHasPaise } from '../services/walletGuard.js';
 
 export const employeeAndVendorRouter = Router();
+
+function isTriggerReferenceVerified(
+  db: ReturnType<typeof getDb>,
+  policy: { orgId: string; rules: { trigger: { type: string } } },
+  triggerReference?: string
+): boolean {
+  const triggerType = policy.rules.trigger.type;
+  if (triggerType === 'none') return true;
+  const ref = triggerReference?.trim();
+  if (!ref) return false;
+
+  if (triggerType === 'milestone') {
+    return Boolean(
+      db
+        .prepare(
+          `SELECT 1 AS ok
+           FROM escrow_milestones ms
+           JOIN escrows e ON e.id = ms.escrow_id
+           WHERE ms.id = ? AND e.org_id = ? AND ms.status IN ('submitted', 'released')`
+        )
+        .get(ref, policy.orgId)
+    );
+  }
+
+  if (triggerType === 'invoice' || triggerType === 'goods_receipt') {
+    const receipt = db
+      .prepare(
+        `SELECT 1 AS ok FROM expense_receipts
+         WHERE org_id = ? AND (id = ? OR invoice_number = ?)
+           AND status IN ('submitted', 'approved') LIMIT 1`
+      )
+      .get(policy.orgId, ref, ref);
+    if (receipt) return true;
+    return Boolean(
+      db
+        .prepare(
+          `SELECT 1 AS ok FROM transactions
+           WHERE org_id = ? AND (id = ? OR voucher_no = ?) AND proof_uploaded = 1
+           LIMIT 1`
+        )
+        .get(policy.orgId, ref, ref)
+    );
+  }
+  return false;
+}
 
 employeeAndVendorRouter.get('/reference-data', (req, res, next) => {
   try {
     const db = getDb();
     resolveActor(db, req);
     res.json({ data: getReferenceData(db) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+employeeAndVendorRouter.post('/employee/kyc/complete', (req, res, next) => {
+  try {
+    const db = getDb();
+    const actor = resolveActor(db, req);
+    if (actor.role !== 'employee') throw new HttpError(403, 'Only employees can complete employee KYC.');
+    const { pan, aadhaarLast4, govtId, dob } = req.body as {
+      pan?: string;
+      aadhaarLast4?: string;
+      govtId?: string;
+      dob?: string;
+    };
+    const cleanPan = (pan || '').trim().toUpperCase();
+    if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(cleanPan)) throw new HttpError(400, 'Valid PAN is required.');
+    const last4 = (aadhaarLast4 || '').trim();
+    if (!/^\d{4}$/.test(last4) && !govtId?.trim()) {
+      throw new HttpError(400, 'Aadhaar last 4 digits or a government ID is required.');
+    }
+    const dobDate = dob ? new Date(dob) : null;
+    if (!dobDate || Number.isNaN(dobDate.getTime())) throw new HttpError(400, 'Valid date of birth is required.');
+    const age = (Date.now() - dobDate.getTime()) / (365.25 * 86400000);
+    if (age < 18) throw new HttpError(400, 'Employee must be at least 18 years old.');
+
+    const result = db.transaction(() => {
+      db.prepare('UPDATE users SET kyc_status = ? WHERE id = ?').run('verified', actor.id);
+      const wallet = ensureEmployeeSubWallet(db, {
+        orgId: actor.orgId,
+        userId: actor.id,
+        userName: actor.name,
+      });
+      db.prepare('UPDATE wallets SET frozen = 0 WHERE id = ?').run(wallet.id);
+
+      const held = db
+        .prepare(
+          `SELECT id, kyc_locked_inr FROM allocations
+           WHERE assignee_id = ? AND status = 'active' AND kyc_locked_inr > 0`
+        )
+        .all(actor.id) as Array<{ id: string; kyc_locked_inr: number }>;
+      const heldTotal = Math.round(held.reduce((s, a) => s + Number(a.kyc_locked_inr || 0), 0) * 100) / 100;
+
+      if (heldTotal > 0) {
+        adjustWalletBalance(db, wallet.id, heldTotal);
+        const settings = getPlatformSettings(db);
+        postJournal(db, {
+          orgId: actor.orgId,
+          type: 'allocation',
+          actorId: actor.id,
+          actorName: actor.name,
+          allocationId: held[0]?.id,
+          counterpartyName: actor.name,
+          mcc: '6012',
+          mccLabel: 'KYC Allocation Release',
+          location: settings.defaultCity || 'Pan-India',
+          amountInr: heldTotal,
+          decision: 'passed',
+          reasonCode: 'NONE',
+          reasonExplanation: `Released ${heldTotal} held allocation funds after employee KYC completion.`,
+          ruleResults: [
+            { rule: 'WHO', passed: true, detail: `${actor.name} (${actor.id}) KYC verified` },
+            { rule: 'WHERE', passed: true, detail: `Employee wallet ${wallet.id}` },
+            { rule: 'WHEN', passed: true, detail: new Date().toISOString() },
+            { rule: 'TRIGGER', passed: true, detail: `Pending KYC allocations ${held.map((h) => h.id).join(', ')}` },
+          ],
+          idempotencyKey: `idem-kyc-release-${actor.id}-${Date.now()}`,
+          lines: [
+            { accountCode: '1102', debitInr: heldTotal },
+            { accountCode: '1150', creditInr: heldTotal },
+          ],
+        });
+        db.prepare(
+          `UPDATE allocations SET kyc_locked_inr = 0, updated_at = ? WHERE assignee_id = ? AND status = 'active' AND kyc_locked_inr > 0`
+        ).run(new Date().toISOString(), actor.id);
+      }
+
+      appendAuditLog(
+        db,
+        actor,
+        'EMPLOYEE_KYC_COMPLETED',
+        `${actor.name} (${actor.id}) • PAN ${cleanPan.slice(-4).padStart(cleanPan.length, '•')} • Wallet ${wallet.id} • Released ₹${heldTotal}`
+      );
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(actor.id) as any;
+      return { user: mapUserRow(row), wallet, releasedHeldInr: heldTotal };
+    })();
+    res.json({ data: result });
   } catch (err) {
     next(err);
   }
@@ -59,31 +195,68 @@ employeeAndVendorRouter.get('/notifications', (req, res, next) => {
 employeeAndVendorRouter.post('/payments/authorize', (req, res, next) => {
   try {
     const db = getDb();
-    const { allocationId, merchantName, mcc, location, amountInr, idempotencyKey } = req.body as {
+    const {
+      allocationId,
+      merchantId,
+      merchantVpa,
+      merchantName,
+      qrPayload,
+      qrMcc,
+      location,
+      amountInr,
+      idempotencyKey,
+      triggerReference,
+    } = req.body as {
       allocationId?: string;
+      merchantId?: string;
+      merchantVpa?: string;
       merchantName?: string;
+      qrPayload?: string;
+      qrMcc?: string;
       mcc?: string;
       location?: string;
       amountInr?: number;
       idempotencyKey?: string;
+      triggerReference?: string;
     };
 
-    if (!allocationId || !merchantName || !mcc || !location || typeof amountInr !== 'number' || !idempotencyKey) {
-      throw new HttpError(400, 'allocationId, merchantName, mcc, location, amountInr, and idempotencyKey are required.');
+    if (!allocationId || !location || typeof amountInr !== 'number' || !idempotencyKey) {
+      throw new HttpError(400, 'allocationId, location, amountInr, and idempotencyKey are required.');
     }
 
-    const existingRow = db.prepare('SELECT id FROM transactions WHERE idempotency_key = ?').get(idempotencyKey) as
-      | { id: string }
-      | undefined;
+    const actor = resolveActor(db, req);
+    const scopedIdempotencyKey = `pay:${actor.orgId}:${actor.id}:${idempotencyKey}`;
+    const existingRow = db
+      .prepare('SELECT id FROM transactions WHERE idempotency_key IN (?, ?) AND actor_id = ? ORDER BY seq ASC LIMIT 1')
+      .get(scopedIdempotencyKey, idempotencyKey, actor.id) as { id: string } | undefined;
     if (existingRow) {
       res.json({ data: getTransactionById(db, existingRow.id) });
       return;
     }
+    const conflictingRow = db
+      .prepare('SELECT actor_id FROM transactions WHERE idempotency_key IN (?, ?) LIMIT 1')
+      .get(scopedIdempotencyKey, idempotencyKey) as { actor_id: string } | undefined;
+    if (conflictingRow && conflictingRow.actor_id !== actor.id) {
+      throw new HttpError(409, 'This idempotency key has already been used by another user or operation.');
+    }
 
-    const actor = resolveActor(db, req);
+    const merchantVerification = verifyMerchant(db, {
+      merchantId,
+      merchantVpa,
+      merchantName,
+      qrMcc,
+      qrPayload,
+    });
+    if (!merchantVerification.verified || !merchantVerification.trustedMcc) {
+      throw new HttpError(422, merchantVerification.reason || 'Merchant could not be verified.');
+    }
+    const trustedMcc = merchantVerification.trustedMcc;
+    const resolvedMerchantName = merchantVerification.merchant?.merchantName || merchantName || 'Verified Merchant';
+
     const settings = getPlatformSettings(db);
-    const accountNames = getAccountNamesMap(db);
-    const mccRow = db.prepare('SELECT label FROM mcc_catalog WHERE code = ?').get(mcc) as { label: string } | undefined;
+    const mccRow = db.prepare('SELECT label FROM mcc_catalog WHERE code = ?').get(trustedMcc) as
+      | { label: string }
+      | undefined;
 
     const txnId = db.transaction(() => {
       const allocRow = db.prepare('SELECT * FROM allocations WHERE id = ?').get(allocationId) as any;
@@ -98,88 +271,175 @@ employeeAndVendorRouter.post('/payments/authorize', (req, res, next) => {
         assigneeId: allocRow.assignee_id,
         assigneeName: allocRow.assignee_name,
         amountInr: allocRow.amount_inr,
+        spentInr: Number(allocRow.spent_inr) || 0,
+        reservedInr: Number(allocRow.reserved_inr) || 0,
+        refundedInr: Number(allocRow.refunded_inr) || 0,
         remainingInr: allocRow.remaining_inr,
         expiresAt: allocRow.expires_at,
         autoRefundScheduled: Boolean(allocRow.auto_refund_scheduled),
         rulesHash: allocRow.rules_hash,
         status: allocRow.status,
+        treasuryWalletId: allocRow.treasury_wallet_id || null,
+        refundStatus: allocRow.refund_status || 'PENDING',
       };
 
       const policy = getPolicyById(db, alloc.policyId);
       if (!policy) throw new HttpError(404, 'Policy for allocation not found.');
+      if (actor.role !== 'super_admin' && alloc.orgId !== actor.orgId) {
+        throw new HttpError(404, 'Allocation not found.');
+      }
+      if (actor.role !== 'super_admin' && policy.orgId !== actor.orgId) {
+        throw new HttpError(404, 'Policy for allocation not found.');
+      }
+      if (actor.role === 'employee' && alloc.assigneeId !== actor.id) {
+        throw new HttpError(403, 'This tagged e₹ allocation belongs to another employee.');
+      }
+      const refundRow = db.prepare('SELECT status FROM allocation_refunds WHERE allocation_id = ?').get(alloc.id) as
+        | { status: string }
+        | undefined;
+      if (
+        refundRow &&
+        ['PROCESSING', 'WAITING_FOR_PENDING_TRANSACTIONS', 'COMPLETED', 'ZERO_BALANCE', 'RECONCILIATION_REQUIRED'].includes(
+          refundRow.status
+        )
+      ) {
+        throw new HttpError(409, `This allocation is ${refundRow.status.toLowerCase().replace(/_/g, ' ')} and cannot authorize new payments.`);
+      }
+      if (actor.role === 'employee' && actor.kycStatus !== 'verified') {
+        throw new HttpError(403, 'Complete KYC before spending from your wallet.');
+      }
+      const allocWallet = db.prepare('SELECT * FROM wallets WHERE id = ?').get(alloc.walletId) as any;
+      if (
+        actor.role === 'employee' &&
+        (!allocWallet || allocWallet.owner_type !== 'employee' || allocWallet.owner_id !== actor.id)
+      ) {
+        throw new HttpError(403, 'No active employee wallet is linked to this allocation.');
+      }
+
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const monthStart = new Date();
+      monthStart.setUTCDate(1);
+      monthStart.setUTCHours(0, 0, 0, 0);
+      const spentSince = (iso: string) =>
+        Number(
+          (
+            db
+              .prepare(
+                `SELECT COALESCE(SUM(t.amount_inr), 0) AS total
+                 FROM transactions t
+                 JOIN allocations a ON a.id = t.allocation_id
+                 WHERE t.actor_id = ? AND a.policy_id = ? AND t.type = 'spend'
+                   AND t.decision = 'passed' AND t.timestamp >= ?`
+              )
+              .get(actor.id, policy.id, iso) as { total: number }
+          ).total
+        );
 
       const evaluation = evaluatePaymentRules({
         policy,
         allocation: alloc,
         actor,
-        merchantName,
-        mcc,
+        merchantName: resolvedMerchantName,
+        mcc: trustedMcc,
         location,
         amountInr,
+        spendContext: {
+          dailySpentInr: spentSince(dayStart.toISOString()),
+          monthlySpentInr: spentSince(monthStart.toISOString()),
+        },
+        triggerVerified: isTriggerReferenceVerified(db, policy, triggerReference),
       });
 
       const txnCount = (db.prepare('SELECT COUNT(*) AS cnt FROM transactions').get() as { cnt: number }).cnt;
       const voucherNo = `RV-${new Date().getFullYear()}-${String(txnCount + 1).padStart(4, '0')}`;
       const gstInr = evaluation.decision === 'passed' ? Math.round(amountInr * settings.defaultSpendGstRate) : 0;
-      const id = `txn-${Date.now().toString(36)}`;
       const now = new Date().toISOString();
 
-      db.prepare(`
-        INSERT INTO transactions (id, org_id, voucher_no, type, actor_id, actor_name, allocation_id, counterparty_name, mcc, mcc_label, location, amount_inr, gst_inr, decision, reason_code, reason_explanation, failed_rule, rule_results_json, erp_sync_status, idempotency_key, timestamp, proof_uploaded)
-        VALUES (?, ?, ?, 'spend', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', ?, ?, 0)
-      `).run(
-        id,
-        policy.orgId,
-        voucherNo,
-        actor.id,
-        actor.name,
-        alloc.id,
-        merchantName,
-        mcc,
-        mccRow?.label || `MCC ${mcc}`,
-        location,
-        amountInr,
-        gstInr,
-        evaluation.decision,
-        evaluation.reasonCode,
-        evaluation.reasonExplanation,
-        evaluation.failedRule ?? null,
-        JSON.stringify(evaluation.ruleResults),
-        idempotencyKey,
-        now
-      );
-
       if (evaluation.decision === 'passed') {
-        const insertLine = db.prepare(`
-          INSERT INTO transaction_ledger_lines (id, transaction_id, account_code, account_name, debit_inr, credit_inr)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        insertLine.run(`ll-${Date.now()}-1`, id, '5101', accountNames['5101'] || 'Travel & Business Expense', amountInr - gstInr, 0);
-        insertLine.run(`ll-${Date.now()}-2`, id, '1405', accountNames['1405'] || 'Input GST Credit', gstInr, 0);
-        insertLine.run(`ll-${Date.now()}-3`, id, '1102', accountNames['1102'] || 'Employee Tagged e₹ Wallet', 0, amountInr);
-
-        db.prepare('UPDATE allocations SET remaining_inr = MAX(0, remaining_inr - ?) WHERE id = ?').run(
-          amountInr,
-          alloc.id
-        );
+        const updated = db
+          .prepare(
+            `UPDATE allocations
+             SET remaining_inr = remaining_inr - ?, spent_inr = spent_inr + ?, updated_at = ?
+             WHERE id = ? AND remaining_inr >= ? AND status = 'active'`
+          )
+          .run(amountInr, amountInr, now, alloc.id, amountInr);
+        if (updated.changes !== 1) {
+          throw new HttpError(409, 'Allocation balance changed while authorizing this payment. Please retry.');
+        }
         db.prepare('UPDATE policies SET spent_inr = spent_inr + ? WHERE id = ?').run(amountInr, policy.id);
-        adjustWalletBalance(db, alloc.walletId, -amountInr, { clampZero: true });
+        const walletRow = db.prepare('SELECT * FROM wallets WHERE id = ?').get(alloc.walletId) as any;
+        if (!walletRow) throw new HttpError(404, 'Employee wallet not found.');
+        if (walletRow.owner_type !== 'employee' || walletRow.owner_id !== alloc.assigneeId) {
+          throw new HttpError(403, 'Allocation wallet does not belong to the assigned employee.');
+        }
+        try {
+          assertWalletHasPaise(walletRow, amountInr, 'Employee wallet');
+        } catch (e) {
+          throw new HttpError(409, e instanceof Error ? e.message : 'Employee wallet is unavailable.');
+        }
+        adjustWalletBalance(db, alloc.walletId, -amountInr);
 
-        applyAccountDeltas(db, [
-          { code: '5101', debitDelta: amountInr - gstInr },
-          { code: '1405', debitDelta: gstInr },
-          { code: '1102', creditDelta: amountInr },
-        ]);
+        postJournal(db, {
+          orgId: policy.orgId,
+          voucherNo,
+          type: 'spend',
+          actorId: actor.id,
+          actorName: actor.name,
+          allocationId: alloc.id,
+          counterpartyName: resolvedMerchantName,
+          mcc: trustedMcc,
+          mccLabel: mccRow?.label || `MCC ${trustedMcc}`,
+          location,
+          amountInr,
+          gstInr,
+          decision: 'passed',
+          reasonCode: evaluation.reasonCode,
+          reasonExplanation: evaluation.reasonExplanation,
+          failedRule: evaluation.failedRule ?? null,
+          ruleResults: evaluation.ruleResults,
+          idempotencyKey: scopedIdempotencyKey,
+          timestamp: now,
+          lines: [
+            { accountCode: '5101', debitInr: amountInr - gstInr },
+            { accountCode: '1405', debitInr: gstInr },
+            { accountCode: '1102', creditInr: amountInr },
+          ],
+        });
+      } else {
+        db.prepare(`
+          INSERT INTO transactions (id, org_id, voucher_no, type, actor_id, actor_name, allocation_id, counterparty_name, mcc, mcc_label, location, amount_inr, gst_inr, decision, reason_code, reason_explanation, failed_rule, rule_results_json, erp_sync_status, idempotency_key, timestamp, proof_uploaded)
+          VALUES (?, ?, ?, 'spend', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'synced', ?, ?, 0)
+        `).run(
+          `txn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          policy.orgId,
+          voucherNo,
+          actor.id,
+          actor.name,
+          alloc.id,
+          resolvedMerchantName,
+          trustedMcc,
+          mccRow?.label || `MCC ${trustedMcc}`,
+          location,
+          amountInr,
+          evaluation.decision,
+          evaluation.reasonCode,
+          evaluation.reasonExplanation,
+          evaluation.failedRule ?? null,
+          JSON.stringify(evaluation.ruleResults),
+          scopedIdempotencyKey,
+          now
+        );
       }
 
       appendAuditLog(
         db,
         actor,
         evaluation.decision === 'passed' ? 'TXN_AUTHORIZED' : 'TXN_DECLINED',
-        `${voucherNo} • ${merchantName} (${evaluation.reasonCode})`
+        `${voucherNo} • ${resolvedMerchantName} (${evaluation.reasonCode})`
       );
 
-      return id;
+      return (db.prepare('SELECT id FROM transactions WHERE idempotency_key = ?').get(scopedIdempotencyKey) as { id: string }).id;
     })();
 
     res.status(201).json({ data: getTransactionById(db, txnId) });
@@ -262,9 +522,19 @@ employeeAndVendorRouter.post('/escrows/milestones/:milestoneId/submit', (req, re
     db.transaction(() => {
       db.prepare(`
         UPDATE escrow_milestones
-        SET status = 'submitted', invoice_number = ?, grn_file_name = ?, submitted_at = ?
+        SET status = 'submitted', invoice_number = ?, grn_file_name = ?, submitted_at = ?,
+            submission_count = submission_count + 1, release_status = 'SUBMITTED', rejection_reason = NULL,
+            updated_at = ?
         WHERE id = ?
-      `).run(invoiceNumber.trim(), file, now, milestoneId);
+      `).run(invoiceNumber.trim(), file, now, now, milestoneId);
+      db.prepare(
+        `UPDATE escrows
+         SET lifecycle_status = CASE
+               WHEN lifecycle_status IN ('FUNDED','IN_PROGRESS','PARTIALLY_RELEASED','MILESTONE_SUBMITTED') THEN 'MILESTONE_SUBMITTED'
+               ELSE lifecycle_status END,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(now, ms.escrow_id);
       appendAuditLog(db, actor, 'ESCROW_MILESTONE_SUBMITTED', `${ms.title} (${invoiceNumber.trim()})`);
     })();
 

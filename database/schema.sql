@@ -23,7 +23,17 @@ CREATE TABLE IF NOT EXISTS orgs (
   active_users INTEGER NOT NULL DEFAULT 1,
   seat_limit INTEGER NOT NULL,
   mrr_inr REAL NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'PENDING_PAYMENT', 'ACTIVE'))
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'PENDING_PAYMENT', 'ACTIVE')),
+  kyb_status TEXT NOT NULL DEFAULT 'pending' CHECK (kyb_status IN ('pending', 'verified')),
+  kyb_pan TEXT,
+  kyb_cin TEXT,
+  kyb_signatory_name TEXT,
+  bank_account_holder_name TEXT,
+  bank_name TEXT,
+  bank_account_number TEXT,
+  bank_account_masked TEXT,
+  bank_ifsc TEXT,
+  kyb_verified_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -75,7 +85,8 @@ CREATE TABLE IF NOT EXISTS wallets (
   rules_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT '',
   frozen INTEGER NOT NULL DEFAULT 0,
-  external_ref TEXT NOT NULL
+  external_ref TEXT NOT NULL,
+  pin_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS onboarding_orders (
@@ -149,14 +160,50 @@ CREATE TABLE IF NOT EXISTS allocations (
   policy_id TEXT NOT NULL REFERENCES policies(id),
   policy_name TEXT NOT NULL,
   wallet_id TEXT NOT NULL REFERENCES wallets(id),
+  treasury_wallet_id TEXT REFERENCES wallets(id),
   assignee_id TEXT NOT NULL,
   assignee_name TEXT NOT NULL,
   amount_inr REAL NOT NULL,
+  spent_inr REAL NOT NULL DEFAULT 0,
+  reserved_inr REAL NOT NULL DEFAULT 0,
+  kyc_locked_inr REAL NOT NULL DEFAULT 0,
+  refunded_inr REAL NOT NULL DEFAULT 0,
   remaining_inr REAL NOT NULL,
   expires_at TEXT NOT NULL,
   auto_refund_scheduled INTEGER NOT NULL DEFAULT 1,
   rules_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'expired_refunded', 'clawed_back', 'completed'))
+  status TEXT NOT NULL CHECK (status IN ('active', 'expired_refunded', 'clawed_back', 'completed')),
+  refund_status TEXT NOT NULL DEFAULT 'PENDING',
+  refunded_at TEXT,
+  last_processing_attempt TEXT,
+  processing_reference TEXT,
+  failure_reason TEXT,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS allocation_refunds (
+  id TEXT PRIMARY KEY,
+  allocation_id TEXT NOT NULL UNIQUE REFERENCES allocations(id),
+  policy_id TEXT NOT NULL REFERENCES policies(id),
+  org_id TEXT NOT NULL REFERENCES orgs(id),
+  employee_id TEXT NOT NULL REFERENCES users(id),
+  employee_wallet_id TEXT NOT NULL REFERENCES wallets(id),
+  treasury_wallet_id TEXT REFERENCES wallets(id),
+  refund_amount_inr REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN (
+    'PENDING', 'PROCESSING', 'WAITING_FOR_PENDING_TRANSACTIONS', 'COMPLETED',
+    'FAILED', 'RETRY_REQUIRED', 'ZERO_BALANCE', 'RECONCILIATION_REQUIRED'
+  )),
+  transaction_id TEXT,
+  journal_reference TEXT,
+  failure_reason TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at TEXT,
+  processing_reference TEXT,
+  last_processing_attempt TEXT,
+  initiated_at TEXT NOT NULL,
+  completed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bills (
@@ -196,7 +243,26 @@ CREATE TABLE IF NOT EXISTS escrows (
   released_amount_inr REAL NOT NULL DEFAULT 0,
   locked_amount_inr REAL NOT NULL,
   expiry_date TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('locked', 'partially_released', 'released', 'disputed'))
+  status TEXT NOT NULL CHECK (status IN ('locked', 'partially_released', 'released', 'disputed')),
+  description TEXT NOT NULL DEFAULT '',
+  project_details TEXT NOT NULL DEFAULT '',
+  start_date TEXT NOT NULL DEFAULT '',
+  completion_date TEXT NOT NULL DEFAULT '',
+  deposit_deadline TEXT NOT NULL DEFAULT '',
+  payment_conditions TEXT NOT NULL DEFAULT '',
+  dispute_resolution_conditions TEXT NOT NULL DEFAULT '',
+  lifecycle_status TEXT NOT NULL DEFAULT 'FUNDED',
+  vendor_accepted_at TEXT,
+  vendor_accepted_by TEXT,
+  vendor_rejected_at TEXT,
+  rejection_reason TEXT,
+  agreement_version INTEGER NOT NULL DEFAULT 1,
+  deposited_amount_inr REAL NOT NULL DEFAULT 0,
+  refunded_amount_inr REAL NOT NULL DEFAULT 0,
+  funding_treasury_wallet_id TEXT,
+  funding_status TEXT NOT NULL DEFAULT 'UNFUNDED',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS escrow_milestones (
@@ -211,14 +277,111 @@ CREATE TABLE IF NOT EXISTS escrow_milestones (
   invoice_number TEXT,
   grn_file_name TEXT,
   submitted_at TEXT,
-  released_at TEXT
+  released_at TEXT,
+  percentage REAL NOT NULL DEFAULT 0,
+  completion_requirements TEXT NOT NULL DEFAULT '',
+  required_documents TEXT NOT NULL DEFAULT '',
+  submission_count INTEGER NOT NULL DEFAULT 0,
+  rejection_reason TEXT,
+  approved_by TEXT,
+  approved_at TEXT,
+  release_status TEXT NOT NULL DEFAULT 'PENDING',
+  updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS escrow_disputes (
   id TEXT PRIMARY KEY,
   escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
   reason TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('open', 'disputed', 'resolved'))
+  status TEXT NOT NULL CHECK (status IN ('open', 'disputed', 'resolved')),
+  category TEXT NOT NULL DEFAULT 'GENERAL',
+  description TEXT NOT NULL DEFAULT '',
+  raised_by_id TEXT,
+  raised_by_name TEXT,
+  raised_by_role TEXT,
+  created_at TEXT NOT NULL DEFAULT '',
+  resolved_at TEXT,
+  resolution TEXT,
+  resolution_reason TEXT,
+  frozen_amount_inr REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS escrow_status_history (
+  id TEXT PRIMARY KEY,
+  escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
+  from_status TEXT,
+  to_status TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  reason TEXT,
+  timestamp TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS escrow_documents (
+  id TEXT PRIMARY KEY,
+  escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
+  category TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  content_base64 TEXT NOT NULL,
+  uploaded_by_id TEXT NOT NULL,
+  uploaded_by_name TEXT NOT NULL,
+  uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS escrow_deposits (
+  id TEXT PRIMARY KEY,
+  escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
+  amount_inr REAL NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('SIMULATED', 'EXTERNAL')),
+  provider TEXT NOT NULL DEFAULT 'INTERNAL_SIMULATION',
+  provider_reference TEXT,
+  status TEXT NOT NULL CHECK (status IN ('INITIATED', 'PENDING', 'PROCESSING', 'SUCCESS', 'FAILED', 'CANCELLED')),
+  idempotency_key TEXT NOT NULL UNIQUE,
+  treasury_wallet_id TEXT NOT NULL REFERENCES wallets(id),
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  failure_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS escrow_release_requests (
+  id TEXT PRIMARY KEY,
+  escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
+  milestone_id TEXT NOT NULL REFERENCES escrow_milestones(id),
+  amount_inr REAL NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PROCESSING', 'SUCCESS', 'FAILED')),
+  requested_by_id TEXT NOT NULL,
+  requested_by_name TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  maker_id TEXT NOT NULL,
+  checker_id TEXT,
+  checker_name TEXT,
+  approved_at TEXT,
+  rejected_at TEXT,
+  rejection_reason TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  transaction_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS escrow_refunds (
+  id TEXT PRIMARY KEY,
+  escrow_id TEXT NOT NULL REFERENCES escrows(id) ON DELETE CASCADE,
+  amount_inr REAL NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('REQUESTED', 'PENDING_APPROVAL', 'APPROVED', 'PROCESSING', 'SUCCESS', 'FAILED', 'CANCELLED')),
+  requested_by_id TEXT NOT NULL,
+  approved_by_id TEXT,
+  reason TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  transaction_id TEXT,
+  treasury_wallet_id TEXT REFERENCES wallets(id),
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  failure_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS escrow_dispute_messages (
@@ -405,11 +568,43 @@ CREATE TABLE IF NOT EXISTS login_otps (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-  code TEXT NOT NULL,
+  code TEXT NOT NULL DEFAULT '',
+  code_hash TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   used INTEGER NOT NULL DEFAULT 0,
+  sent_at TEXT,
+  used_at TEXT,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS subscription_receipts (
+  id TEXT PRIMARY KEY,
+  receipt_number TEXT NOT NULL UNIQUE,
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  user_id TEXT,
+  subscription_id TEXT,
+  razorpay_payment_id TEXT NOT NULL UNIQUE,
+  razorpay_order_id TEXT NOT NULL,
+  razorpay_subscription_id TEXT,
+  plan_name TEXT NOT NULL,
+  billing_cycle TEXT NOT NULL,
+  amount_inr REAL NOT NULL,
+  tax_amount_inr REAL NOT NULL DEFAULT 0,
+  total_amount_inr REAL NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  payment_method TEXT,
+  payment_status TEXT NOT NULL CHECK (payment_status IN ('SUCCESS', 'PENDING', 'FAILED')),
+  receipt_pdf_base64 TEXT,
+  recipient_email TEXT NOT NULL,
+  email_status TEXT NOT NULL DEFAULT 'PENDING',
+  email_sent_at TEXT,
+  email_error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscription_receipts_org ON subscription_receipts (org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_subscription_receipts_payment ON subscription_receipts (razorpay_payment_id);
 
 CREATE TABLE IF NOT EXISTS password_resets (
   id TEXT PRIMARY KEY,
@@ -422,7 +617,13 @@ CREATE TABLE IF NOT EXISTS password_resets (
 
 CREATE TABLE IF NOT EXISTS mcc_catalog (
   code TEXT PRIMARY KEY,
-  label TEXT NOT NULL
+  label TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Other',
+  description TEXT NOT NULL DEFAULT '',
+  examples TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+  source TEXT NOT NULL DEFAULT 'Rupee Vault seed',
+  updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS location_options (
@@ -453,6 +654,24 @@ CREATE TABLE IF NOT EXISTS demo_qr_merchants (
   location TEXT NOT NULL,
   suggested_amount REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS merchant_registry (
+  id TEXT PRIMARY KEY,
+  org_id TEXT REFERENCES orgs(id),
+  merchant_name TEXT NOT NULL,
+  merchant_vpa TEXT NOT NULL UNIQUE,
+  merchant_identifier TEXT,
+  acquiring_provider TEXT NOT NULL,
+  verified_mcc TEXT REFERENCES mcc_catalog(code),
+  verification_status TEXT NOT NULL CHECK (verification_status IN ('VERIFIED', 'PENDING', 'REJECTED', 'UNVERIFIED')),
+  verification_source TEXT NOT NULL,
+  verified_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_registry_vpa ON merchant_registry (merchant_vpa);
+CREATE INDEX IF NOT EXISTS idx_merchant_registry_status ON merchant_registry (verification_status);
 
 CREATE TABLE IF NOT EXISTS reason_code_docs (
   code TEXT PRIMARY KEY,

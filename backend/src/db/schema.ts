@@ -16,6 +16,32 @@ export function initSchema(db: Database.Database): void {
     db.exec('ALTER TABLE location_options ADD COLUMN is_outside_geofence INTEGER NOT NULL DEFAULT 0;');
   }
 
+  // MCC master catalogue: extend the original code/label table without losing data.
+  const mccCols = db.prepare('PRAGMA table_info(mcc_catalog)').all() as Array<{ name: string }>;
+  const hasMccCol = (name: string) => mccCols.some((c) => c.name === name);
+  if (!hasMccCol('category')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN category TEXT NOT NULL DEFAULT 'Other';");
+  }
+  if (!hasMccCol('description')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+  }
+  if (!hasMccCol('examples')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN examples TEXT NOT NULL DEFAULT '';");
+  }
+  if (!hasMccCol('status')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN status TEXT NOT NULL DEFAULT 'active';");
+  }
+  if (!hasMccCol('source')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN source TEXT NOT NULL DEFAULT 'Rupee Vault seed';");
+  }
+  if (!hasMccCol('updated_at')) {
+    db.exec("ALTER TABLE mcc_catalog ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_mcc_catalog_category ON mcc_catalog (category);
+    CREATE INDEX IF NOT EXISTS idx_mcc_catalog_status ON mcc_catalog (status);
+  `);
+
   const onbCols = db.prepare('PRAGMA table_info(onboarding_orders)').all() as Array<{ name: string }>;
   if (!onbCols.some((c) => c.name === 'deployment_tier')) {
     db.exec("ALTER TABLE onboarding_orders ADD COLUMN deployment_tier TEXT NOT NULL DEFAULT 'shared';");
@@ -71,6 +97,49 @@ export function initSchema(db: Database.Database): void {
     })();
     db.pragma('foreign_keys = ON');
   }
+
+  // Organisation KYB / bank details. No bank balance is ever stored or returned.
+  const orgColsAfterUpgrade = db.prepare('PRAGMA table_info(orgs)').all() as Array<{ name: string }>;
+  const hasOrgCol = (name: string) => orgColsAfterUpgrade.some((c) => c.name === name);
+  for (const [column, sql] of [
+    ['kyb_status', "ALTER TABLE orgs ADD COLUMN kyb_status TEXT NOT NULL DEFAULT 'pending';"],
+    ['kyb_pan', 'ALTER TABLE orgs ADD COLUMN kyb_pan TEXT;'],
+    ['kyb_cin', 'ALTER TABLE orgs ADD COLUMN kyb_cin TEXT;'],
+    ['kyb_signatory_name', 'ALTER TABLE orgs ADD COLUMN kyb_signatory_name TEXT;'],
+    ['bank_account_holder_name', 'ALTER TABLE orgs ADD COLUMN bank_account_holder_name TEXT;'],
+    ['bank_name', 'ALTER TABLE orgs ADD COLUMN bank_name TEXT;'],
+    ['bank_account_number', 'ALTER TABLE orgs ADD COLUMN bank_account_number TEXT;'],
+    ['bank_account_masked', 'ALTER TABLE orgs ADD COLUMN bank_account_masked TEXT;'],
+    ['bank_ifsc', 'ALTER TABLE orgs ADD COLUMN bank_ifsc TEXT;'],
+    ['kyb_verified_at', 'ALTER TABLE orgs ADD COLUMN kyb_verified_at TEXT;'],
+  ] as Array<[string, string]>) {
+    if (!hasOrgCol(column)) db.exec(sql);
+  }
+  db.exec(`
+    UPDATE orgs SET kyb_status = 'verified'
+    WHERE kyb_status = 'pending'
+      AND EXISTS (
+        SELECT 1 FROM wallets w
+        WHERE w.org_id = orgs.id AND (w.wallet_type = 'ORG_POOL' OR w.owner_type = 'treasury')
+      );
+  `);
+
+  // Email OTP challenges store only a salted hash plus attempt metadata.
+  const otpCols = db.prepare('PRAGMA table_info(login_otps)').all() as Array<{ name: string }>;
+  const hasOtpCol = (name: string) => otpCols.some((c) => c.name === name);
+  for (const [column, sql] of [
+    ['code_hash', 'ALTER TABLE login_otps ADD COLUMN code_hash TEXT;'],
+    ['attempts', 'ALTER TABLE login_otps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;'],
+    ['sent_at', 'ALTER TABLE login_otps ADD COLUMN sent_at TEXT;'],
+    ['used_at', 'ALTER TABLE login_otps ADD COLUMN used_at TEXT;'],
+  ] as Array<[string, string]>) {
+    if (!hasOtpCol(column)) db.exec(sql);
+  }
+  // Invalidate legacy plaintext OTPs. Users request a fresh hashed challenge.
+  db.exec(`
+    UPDATE login_otps SET used = 1, code = '', used_at = COALESCE(used_at, datetime('now'))
+    WHERE used = 0 AND (code_hash IS NULL OR code_hash = '');
+  `);
 
   // Policies table migration: track suspended boolean + timestamp while preserving approval statuses
   const policyTableMeta = db
@@ -156,6 +225,173 @@ export function initSchema(db: Database.Database): void {
   if (!hasWalletCol('created_at')) {
     db.exec("ALTER TABLE wallets ADD COLUMN created_at TEXT NOT NULL DEFAULT '';");
   }
+  if (!hasWalletCol('pin_hash')) {
+    db.exec('ALTER TABLE wallets ADD COLUMN pin_hash TEXT;');
+  }
+
+  // Allocation-level fund accounting + automatic expiry refunds.
+  const allocCols = db.prepare('PRAGMA table_info(allocations)').all() as Array<{ name: string }>;
+  const hasAllocCol = (name: string) => allocCols.some((c) => c.name === name);
+  const allocMigrations: Array<[string, string]> = [
+    ['treasury_wallet_id', 'ALTER TABLE allocations ADD COLUMN treasury_wallet_id TEXT;'],
+    ['spent_inr', 'ALTER TABLE allocations ADD COLUMN spent_inr REAL NOT NULL DEFAULT 0;'],
+    ['reserved_inr', 'ALTER TABLE allocations ADD COLUMN reserved_inr REAL NOT NULL DEFAULT 0;'],
+    ['kyc_locked_inr', 'ALTER TABLE allocations ADD COLUMN kyc_locked_inr REAL NOT NULL DEFAULT 0;'],
+    ['refunded_inr', 'ALTER TABLE allocations ADD COLUMN refunded_inr REAL NOT NULL DEFAULT 0;'],
+    ['refund_status', "ALTER TABLE allocations ADD COLUMN refund_status TEXT NOT NULL DEFAULT 'PENDING';"],
+    ['refunded_at', 'ALTER TABLE allocations ADD COLUMN refunded_at TEXT;'],
+    ['last_processing_attempt', 'ALTER TABLE allocations ADD COLUMN last_processing_attempt TEXT;'],
+    ['processing_reference', 'ALTER TABLE allocations ADD COLUMN processing_reference TEXT;'],
+    ['failure_reason', 'ALTER TABLE allocations ADD COLUMN failure_reason TEXT;'],
+    ['created_at', "ALTER TABLE allocations ADD COLUMN created_at TEXT NOT NULL DEFAULT '';"],
+    ['updated_at', "ALTER TABLE allocations ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"],
+  ];
+  for (const [column, sql] of allocMigrations) {
+    if (!hasAllocCol(column)) db.exec(sql);
+  }
+
+  // Establish the original funding Treasury only when it is unambiguous (exactly
+  // one treasury wallet exists for the organisation). Otherwise leave NULL so the
+  // refund service flags the allocation for authorised reconciliation.
+  db.exec(`
+    UPDATE allocations
+    SET treasury_wallet_id = (
+      SELECT w.id FROM wallets w
+      WHERE w.org_id = allocations.org_id
+        AND (w.wallet_type = 'ORG_POOL' OR w.owner_type = 'treasury')
+      ORDER BY CASE WHEN w.wallet_type = 'ORG_POOL' THEN 0 ELSE 1 END, w.rowid ASC
+      LIMIT 1
+    )
+    WHERE treasury_wallet_id IS NULL
+      AND (
+        SELECT COUNT(*) FROM wallets w
+        WHERE w.org_id = allocations.org_id
+          AND (w.wallet_type = 'ORG_POOL' OR w.owner_type = 'treasury')
+      ) = 1;
+  `);
+
+  // Derive spent amount for still-active allocations from the ledger-backed
+  // remaining balance. Historical clawed-back/expired rows are left untouched.
+  db.exec(`
+    UPDATE allocations
+    SET spent_inr = MAX(0, amount_inr - remaining_inr - refunded_inr)
+    WHERE status = 'active' AND spent_inr = 0 AND remaining_inr < amount_inr;
+  `);
+
+  db.exec(`
+    INSERT OR IGNORE INTO accounts (code, name, type, debit_total_inr, credit_total_inr)
+    VALUES ('1150', 'Pending KYC Employee Allocations', 'Asset', 0, 0);
+    CREATE INDEX IF NOT EXISTS idx_allocations_expiry ON allocations (expires_at, status);
+    CREATE INDEX IF NOT EXISTS idx_allocations_treasury ON allocations (treasury_wallet_id);
+    CREATE INDEX IF NOT EXISTS idx_allocations_assignee ON allocations (assignee_id);
+    CREATE INDEX IF NOT EXISTS idx_allocation_refunds_status ON allocation_refunds (status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_allocation_refunds_org ON allocation_refunds (org_id);
+    CREATE INDEX IF NOT EXISTS idx_allocation_refunds_treasury ON allocation_refunds (treasury_wallet_id);
+  `);
+
+  // Escrow agreement lifecycle migration.
+  const escrowCols = db.prepare('PRAGMA table_info(escrows)').all() as Array<{ name: string }>;
+  const hasEscrowCol = (name: string) => escrowCols.some((c) => c.name === name);
+  const escrowMigrations: Array<[string, string]> = [
+    ['description', "ALTER TABLE escrows ADD COLUMN description TEXT NOT NULL DEFAULT '';"],
+    ['project_details', "ALTER TABLE escrows ADD COLUMN project_details TEXT NOT NULL DEFAULT '';"],
+    ['start_date', "ALTER TABLE escrows ADD COLUMN start_date TEXT NOT NULL DEFAULT '';"],
+    ['completion_date', "ALTER TABLE escrows ADD COLUMN completion_date TEXT NOT NULL DEFAULT '';"],
+    ['deposit_deadline', "ALTER TABLE escrows ADD COLUMN deposit_deadline TEXT NOT NULL DEFAULT '';"],
+    ['payment_conditions', "ALTER TABLE escrows ADD COLUMN payment_conditions TEXT NOT NULL DEFAULT '';"],
+    ['dispute_resolution_conditions', "ALTER TABLE escrows ADD COLUMN dispute_resolution_conditions TEXT NOT NULL DEFAULT '';"],
+    ['lifecycle_status', "ALTER TABLE escrows ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'FUNDED';"],
+    ['vendor_accepted_at', 'ALTER TABLE escrows ADD COLUMN vendor_accepted_at TEXT;'],
+    ['vendor_accepted_by', 'ALTER TABLE escrows ADD COLUMN vendor_accepted_by TEXT;'],
+    ['vendor_rejected_at', 'ALTER TABLE escrows ADD COLUMN vendor_rejected_at TEXT;'],
+    ['rejection_reason', 'ALTER TABLE escrows ADD COLUMN rejection_reason TEXT;'],
+    ['agreement_version', 'ALTER TABLE escrows ADD COLUMN agreement_version INTEGER NOT NULL DEFAULT 1;'],
+    ['deposited_amount_inr', 'ALTER TABLE escrows ADD COLUMN deposited_amount_inr REAL NOT NULL DEFAULT 0;'],
+    ['refunded_amount_inr', 'ALTER TABLE escrows ADD COLUMN refunded_amount_inr REAL NOT NULL DEFAULT 0;'],
+    ['funding_treasury_wallet_id', 'ALTER TABLE escrows ADD COLUMN funding_treasury_wallet_id TEXT;'],
+    ['funding_status', "ALTER TABLE escrows ADD COLUMN funding_status TEXT NOT NULL DEFAULT 'UNFUNDED';"],
+    ['created_at', "ALTER TABLE escrows ADD COLUMN created_at TEXT NOT NULL DEFAULT '';"],
+    ['updated_at', "ALTER TABLE escrows ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"],
+  ];
+  for (const [column, sql] of escrowMigrations) {
+    if (!hasEscrowCol(column)) db.exec(sql);
+  }
+  db.exec(`
+    UPDATE escrows SET
+      lifecycle_status = CASE status
+        WHEN 'locked' THEN 'FUNDED'
+        WHEN 'partially_released' THEN 'PARTIALLY_RELEASED'
+        WHEN 'released' THEN 'COMPLETED'
+        WHEN 'disputed' THEN 'DISPUTED'
+        ELSE 'FUNDED'
+      END
+    WHERE lifecycle_status IS NULL OR lifecycle_status = '' OR lifecycle_status = 'FUNDED';
+
+    UPDATE escrows SET deposited_amount_inr = total_amount_inr WHERE deposited_amount_inr = 0;
+    UPDATE escrows SET funding_status = 'FUNDED' WHERE funding_status = 'UNFUNDED';
+    UPDATE escrows SET created_at = COALESCE(NULLIF(created_at, ''), datetime('now'))
+      WHERE created_at = '';
+    UPDATE escrows SET updated_at = COALESCE(NULLIF(updated_at, ''), datetime('now'))
+      WHERE updated_at = '';
+
+    UPDATE escrows
+    SET funding_treasury_wallet_id = (
+      SELECT w.id FROM wallets w
+      WHERE w.org_id = escrows.org_id
+        AND (w.wallet_type = 'ORG_POOL' OR w.owner_type = 'treasury')
+      ORDER BY CASE WHEN w.wallet_type = 'ORG_POOL' THEN 0 ELSE 1 END, w.rowid ASC
+      LIMIT 1
+    )
+    WHERE funding_treasury_wallet_id IS NULL
+      AND (
+        SELECT COUNT(*) FROM wallets w
+        WHERE w.org_id = escrows.org_id
+          AND (w.wallet_type = 'ORG_POOL' OR w.owner_type = 'treasury')
+      ) = 1;
+  `);
+
+  const emCols = db.prepare('PRAGMA table_info(escrow_milestones)').all() as Array<{ name: string }>;
+  const hasEmCol = (name: string) => emCols.some((c) => c.name === name);
+  for (const [column, sql] of [
+    ['percentage', 'ALTER TABLE escrow_milestones ADD COLUMN percentage REAL NOT NULL DEFAULT 0;'],
+    ['completion_requirements', "ALTER TABLE escrow_milestones ADD COLUMN completion_requirements TEXT NOT NULL DEFAULT '';"],
+    ['required_documents', "ALTER TABLE escrow_milestones ADD COLUMN required_documents TEXT NOT NULL DEFAULT '';"],
+    ['submission_count', 'ALTER TABLE escrow_milestones ADD COLUMN submission_count INTEGER NOT NULL DEFAULT 0;'],
+    ['rejection_reason', 'ALTER TABLE escrow_milestones ADD COLUMN rejection_reason TEXT;'],
+    ['approved_by', 'ALTER TABLE escrow_milestones ADD COLUMN approved_by TEXT;'],
+    ['approved_at', 'ALTER TABLE escrow_milestones ADD COLUMN approved_at TEXT;'],
+    ['release_status', "ALTER TABLE escrow_milestones ADD COLUMN release_status TEXT NOT NULL DEFAULT 'PENDING';"],
+    ['updated_at', "ALTER TABLE escrow_milestones ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"],
+  ] as Array<[string, string]>) {
+    if (!hasEmCol(column)) db.exec(sql);
+  }
+
+  const edCols = db.prepare('PRAGMA table_info(escrow_disputes)').all() as Array<{ name: string }>;
+  const hasEdCol = (name: string) => edCols.some((c) => c.name === name);
+  for (const [column, sql] of [
+    ['category', "ALTER TABLE escrow_disputes ADD COLUMN category TEXT NOT NULL DEFAULT 'GENERAL';"],
+    ['description', "ALTER TABLE escrow_disputes ADD COLUMN description TEXT NOT NULL DEFAULT '';"],
+    ['raised_by_id', 'ALTER TABLE escrow_disputes ADD COLUMN raised_by_id TEXT;'],
+    ['raised_by_name', 'ALTER TABLE escrow_disputes ADD COLUMN raised_by_name TEXT;'],
+    ['raised_by_role', 'ALTER TABLE escrow_disputes ADD COLUMN raised_by_role TEXT;'],
+    ['created_at', "ALTER TABLE escrow_disputes ADD COLUMN created_at TEXT NOT NULL DEFAULT '';"],
+    ['resolved_at', 'ALTER TABLE escrow_disputes ADD COLUMN resolved_at TEXT;'],
+    ['resolution', 'ALTER TABLE escrow_disputes ADD COLUMN resolution TEXT;'],
+    ['resolution_reason', 'ALTER TABLE escrow_disputes ADD COLUMN resolution_reason TEXT;'],
+    ['frozen_amount_inr', 'ALTER TABLE escrow_disputes ADD COLUMN frozen_amount_inr REAL NOT NULL DEFAULT 0;'],
+  ] as Array<[string, string]>) {
+    if (!hasEdCol(column)) db.exec(sql);
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_escrows_lifecycle ON escrows (lifecycle_status);
+    CREATE INDEX IF NOT EXISTS idx_escrows_vendor ON escrows (vendor_id);
+    CREATE INDEX IF NOT EXISTS idx_escrow_status_history_escrow ON escrow_status_history (escrow_id, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_escrow_documents_escrow ON escrow_documents (escrow_id, category);
+    CREATE INDEX IF NOT EXISTS idx_escrow_deposits_escrow ON escrow_deposits (escrow_id, status);
+    CREATE INDEX IF NOT EXISTS idx_escrow_release_requests_escrow ON escrow_release_requests (escrow_id, status);
+    CREATE INDEX IF NOT EXISTS idx_escrow_refunds_escrow ON escrow_refunds (escrow_id, status);
+  `);
 
   // Upgrade existing transactions table CHECK constraint if needed to allow TREASURY_TOPUP
   const txnTableMeta = db
@@ -342,6 +578,7 @@ export function clearAllTables(db: Database.Database): void {
     'deployment_tiers',
     'reason_code_docs',
     'demo_qr_merchants',
+    'merchant_registry',
     'role_definitions',
     'bill_categories',
     'location_options',
@@ -360,18 +597,25 @@ export function clearAllTables(db: Database.Database): void {
     'support_tickets',
     'expense_receipts',
     'transactions',
+    'escrow_refunds',
+    'escrow_release_requests',
+    'escrow_deposits',
+    'escrow_documents',
+    'escrow_status_history',
     'escrow_dispute_messages',
     'escrow_disputes',
     'escrow_milestones',
     'escrows',
     'vendors',
     'bills',
+    'allocation_refunds',
     'allocations',
     'policy_approval_events',
     'policy_versions',
     'policies',
     'wallets',
     'onboarding_orders',
+    'subscription_receipts',
     'platform_invoices',
     'users',
     'orgs',

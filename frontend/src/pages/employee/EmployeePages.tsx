@@ -23,6 +23,7 @@ import {
 import { ExpenseReceipt, Transaction } from '@/types';
 import {
     authorizePayment,
+    completeEmployeeKyc,
     createExpenseReceipt,
     deleteExpenseReceipt,
     fetchAllocations,
@@ -52,6 +53,95 @@ import {
     UploadedFileMeta,
 } from '@/components/shared/SharedComponents';
 import { DataTable } from '@/components/shared/DataTable';
+
+const EmployeeKycModal: React.FC = () => {
+    const { users } = useDbStore();
+    const currentUserId = useAuthStore((s) => s.currentUserId);
+    const hydrateFromServer = useDbStore((s) => s.hydrateFromServer);
+    const pushToast = useToastStore((s) => s.pushToast);
+    const me = users.find((u) => u.id === currentUserId);
+    const [pan, setPan] = React.useState('');
+    const [aadhaarLast4, setAadhaarLast4] = React.useState('');
+    const [govtId, setGovtId] = React.useState('');
+    const [dob, setDob] = React.useState('');
+    const [submitting, setSubmitting] = React.useState(false);
+
+    if (!me || me.role !== 'employee' || me.kycStatus === 'verified') return null;
+
+    const submit = async () => {
+        if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan.trim().toUpperCase())) {
+            pushToast({ title: 'Invalid PAN', description: 'Enter a valid 10-character PAN.', variant: 'error' });
+            return;
+        }
+        if (!dob) {
+            pushToast({ title: 'Date of Birth Required', variant: 'error' });
+            return;
+        }
+        if (!/^\d{4}$/.test(aadhaarLast4.trim()) && !govtId.trim()) {
+            pushToast({ title: 'Identity Reference Required', description: 'Enter Aadhaar last 4 digits or a government ID.', variant: 'error' });
+            return;
+        }
+        setSubmitting(true);
+        try {
+            await completeEmployeeKyc({
+                pan: pan.trim().toUpperCase(),
+                aadhaarLast4: aadhaarLast4.trim() || undefined,
+                govtId: govtId.trim() || undefined,
+                dob,
+            });
+            await hydrateFromServer();
+            pushToast({ title: 'KYC Completed', description: 'Your wallet and policy-bound spending are now unlocked.', variant: 'success' });
+        } catch (e: any) {
+            pushToast({ title: 'KYC Failed', description: e?.message || 'Unable to complete KYC.', variant: 'error' });
+        } finally {
+            setSubmitting(false);
+        }
+    };
+
+    return (
+        <Modal
+            open
+            onClose={() => undefined}
+            title="Complete KYC to Access Your Wallet"
+            subtitle="Your organisation added you with Pending KYC. Submit these details once to unlock your employee wallet and policy-bound spending."
+        >
+            <div className="space-y-3">
+                <Input
+                    label="PAN *"
+                    value={pan}
+                    maxLength={10}
+                    onChange={(e) => setPan(e.target.value.toUpperCase())}
+                    placeholder="ABCDE1234F"
+                />
+                <div className="grid sm:grid-cols-2 gap-3">
+                    <Input
+                        label="Aadhaar Last 4 Digits"
+                        value={aadhaarLast4}
+                        maxLength={4}
+                        inputMode="numeric"
+                        onChange={(e) => setAadhaarLast4(e.target.value.replace(/\D/g, ''))}
+                        placeholder="1234"
+                    />
+                    <Input
+                        label="Government ID (alternative)"
+                        value={govtId}
+                        onChange={(e) => setGovtId(e.target.value)}
+                        placeholder="Passport / Voter ID / DL"
+                    />
+                </div>
+                <Input label="Date of Birth *" type="date" value={dob} onChange={(e) => setDob(e.target.value)} />
+                <div className="rounded-control bg-surface-subtle p-3 text-[11px] text-ink-muted">
+                    This is a development KYC check. No external identity provider is contacted and no Aadhaar number is stored.
+                </div>
+                <div className="flex justify-end">
+                    <Button loading={submitting} onClick={() => void submit()}>
+                        Submit KYC &amp; Unlock Wallet
+                    </Button>
+                </div>
+            </div>
+        </Modal>
+    );
+};
 
 export const EmployeeDashboard: React.FC = () => {
     const { allocations, transactions, users, notifications } = useDbStore();
@@ -89,6 +179,7 @@ export const EmployeeDashboard: React.FC = () => {
 
     return (
         <div>
+            <EmployeeKycModal />
             <PageHeader
                 title={`Welcome, ${me.name}`}
                 breadcrumbs={['Employee', 'Dashboard']}
@@ -245,6 +336,7 @@ export const EmployeeWallet: React.FC = () => {
 
     return (
         <div className="space-y-6">
+            <EmployeeKycModal />
             <PageHeader
                 title="My Wallet & Purpose-Bound Tags"
                 breadcrumbs={['Employee', 'My Wallet']}
@@ -300,7 +392,7 @@ export const EmployeeWallet: React.FC = () => {
                 <div className="space-y-4">
                     {myAllocs.map((a) => {
                         const pol = policies.find((p) => p.id === a.policyId);
-                        const spentInr = Math.max(0, a.amountInr - a.remainingInr);
+                        const spentInr = Math.max(0, Number(a.spentInr) || a.amountInr - a.remainingInr);
                         const pctLeft = a.amountInr > 0 ? Math.min(100, Math.round((a.remainingInr / a.amountInr) * 100)) : 0;
                         const daysLeft = daysUntil(a.expiresAt);
                         const allowedMccs = pol?.rules.where.allowedMccs || [];
@@ -341,6 +433,16 @@ export const EmployeeWallet: React.FC = () => {
                                         <span>{a.status === 'active' ? `${daysLeft} day${daysLeft === 1 ? '' : 's'} left` : `Ended ${formatDateIN(a.expiresAt)}`}</span>
                                     </div>
                                 </div>
+
+                                {a.refundStatus && a.refundStatus !== 'PENDING' && (
+                                    <div className="flex flex-wrap items-center gap-2 rounded-control border border-line-subtle bg-surface-subtle px-3 py-2 text-xs">
+                                        <span className="font-semibold text-ink-secondary">Treasury refund:</span>
+                                        <span className="font-medium text-ink-primary">{a.refundStatus.replace(/_/g, ' ')}</span>
+                                        {(a.refundedInr || 0) > 0 && (
+                                            <span className="text-ink-muted">• {formatINR(a.refundedInr || 0)} recovered by company</span>
+                                        )}
+                                    </div>
+                                )}
 
                                 {/* Friendly Visual Rule Summary */}
                                 {pol && (
@@ -435,7 +537,7 @@ export const EmployeeWallet: React.FC = () => {
 };
 
 export const PayWithRules: React.FC = () => {
-    const { allocations, users, referenceData } = useDbStore();
+    const { allocations, users, referenceData, policies } = useDbStore();
     const { demoQrMerchants, locationOptions, geofenceTestLocations } = referenceData;
     const currentUserId = useAuthStore((s) => s.currentUserId);
     const actor = users.find((u) => u.id === currentUserId);
@@ -449,6 +551,7 @@ export const PayWithRules: React.FC = () => {
     const myActiveAllocs = allocations.filter((a) => a.assigneeId === actor?.id && a.status === 'active');
     const [selectedAllocId, setSelectedAllocId] = React.useState(myActiveAllocs[0]?.id || '');
     const activeAlloc = myActiveAllocs.find((a) => a.id === selectedAllocId) || myActiveAllocs[0];
+    const activePolicy = activeAlloc ? policies.find((p) => p.id === activeAlloc.policyId) : undefined;
     const [selectedMerchant, setSelectedMerchant] = React.useState(
         demoQrMerchants[0] || { id: '', merchantName: '', mcc: '', location: '', suggestedAmount: 0 }
     );
@@ -460,6 +563,8 @@ export const PayWithRules: React.FC = () => {
     const [scannerOpen, setScannerOpen] = React.useState(false);
     const [scanError, setScanError] = React.useState<string | null>(null);
     const [merchantChosen, setMerchantChosen] = React.useState(false);
+    const [scannedQrPayload, setScannedQrPayload] = React.useState('');
+    const [triggerReference, setTriggerReference] = React.useState('');
     const videoRef = React.useRef<HTMLVideoElement>(null);
     const streamRef = React.useRef<MediaStream | null>(null);
 
@@ -474,6 +579,7 @@ export const PayWithRules: React.FC = () => {
 
     const applyScannedValue = (raw: string) => {
         const normalized = raw.trim();
+        setScannedQrPayload(normalized);
         let merchant: typeof selectedMerchant | undefined = demoQrMerchants.find(
             (m) => normalized.includes(m.id) || normalized.includes(m.merchantName)
         );
@@ -484,11 +590,17 @@ export const PayWithRules: React.FC = () => {
                 if (typeof name === 'string' && name.trim()) {
                     merchant =
                         demoQrMerchants.find((m) => m.merchantName.toLowerCase() === name.toLowerCase()) || {
-                            id: `scanned-${Date.now()}`,
+                            id: '',
                             merchantName: name,
-                            mcc: typeof parsed.mcc === 'string' ? parsed.mcc : '',
+                            mcc: typeof parsed.mcc === 'string' ? parsed.mcc : typeof parsed.mc === 'string' ? parsed.mc : '',
                             location: typeof parsed.location === 'string' ? parsed.location : locationOptions[0] || '',
-                            suggestedAmount: Number(parsed.amount) || 0,
+                            suggestedAmount: Number(parsed.amount) || Number(parsed.am) || 0,
+                            merchantVpa:
+                                typeof parsed.merchantVpa === 'string'
+                                    ? parsed.merchantVpa
+                                    : typeof parsed.pa === 'string'
+                                      ? parsed.pa
+                                      : undefined,
                         };
                 }
             } catch {
@@ -623,16 +735,6 @@ export const PayWithRules: React.FC = () => {
                         className="mt-1.5 block w-full rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-xs text-ink-primary file:mr-3 file:rounded file:border-0 file:bg-brand-blue file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-white"
                     />
                 </label>
-                <div>
-                    <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-ink-muted">Simulated merchants</p>
-                    <QRScannerMock
-                        selectedId={selectedMerchant.id}
-                        onSelect={(m) => {
-                            selectMerchant(m);
-                            setScannerOpen(false);
-                        }}
-                    />
-                </div>
             </div>
         </Modal>
     );
@@ -640,6 +742,7 @@ export const PayWithRules: React.FC = () => {
     if (!activeAlloc) {
         return (
             <div>
+                <EmployeeKycModal />
                 <PageHeader title="Pay with Programmable e₹" subtitle="No active allocation available." breadcrumbs={['Employee', 'Pay']} />
                 <Card className="w-full p-5 space-y-5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -723,8 +826,14 @@ export const PayWithRules: React.FC = () => {
         try {
             const res = await authorizePayment({
                 allocationId: activeAlloc.id,
+                ...(selectedMerchant.id && !selectedMerchant.id.startsWith('scanned-')
+                    ? { merchantId: selectedMerchant.id }
+                    : {}),
+                merchantVpa: selectedMerchant.merchantVpa,
                 merchantName: selectedMerchant.merchantName,
-                mcc: selectedMerchant.mcc,
+                qrMcc: selectedMerchant.mcc,
+                qrPayload: scannedQrPayload || undefined,
+                triggerReference: triggerReference.trim() || undefined,
                 location,
                 amountInr,
                 idempotencyKey: keyToUse,
@@ -748,6 +857,7 @@ export const PayWithRules: React.FC = () => {
 
     return (
         <div>
+            <EmployeeKycModal />
             <PageHeader
                 title="Pay with Programmable e₹"
                 breadcrumbs={['Employee', 'Pay']}
@@ -768,7 +878,13 @@ export const PayWithRules: React.FC = () => {
                     </Button>
                 </div>
 
-                <QRScannerMock selectedId={selectedMerchant.id} onSelect={selectMerchant} />
+                <QRScannerMock
+                    selectedId={selectedMerchant.id}
+                    onSelect={(m) => {
+                        setScannedQrPayload('');
+                        selectMerchant(m);
+                    }}
+                />
 
                 <div className="grid sm:grid-cols-2 gap-3">
                     <Input label="Amount (₹ Test Money)" type="number" value={amountInr || ''} onChange={(e) => setAmountInr(Number(e.target.value))} />
@@ -781,6 +897,16 @@ export const PayWithRules: React.FC = () => {
                         ))}
                     </Select>
                 </div>
+
+                {activePolicy && activePolicy.rules.trigger.type !== 'none' && (
+                    <Input
+                        label={`Trigger Reference (${activePolicy.rules.trigger.type.replace(/_/g, ' ')}) *`}
+                        value={triggerReference}
+                        onChange={(e) => setTriggerReference(e.target.value)}
+                        hint="A verified milestone, invoice or goods-receipt reference is required for this policy."
+                        placeholder="Milestone ID / invoice number / receipt ID"
+                    />
+                )}
 
                 <div className="flex flex-wrap gap-2">
                     <Button loading={loading} onClick={() => runPay()}>

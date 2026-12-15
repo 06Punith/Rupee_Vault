@@ -3,6 +3,7 @@ export type Role = 'super_admin' | 'org_admin' | 'finance' | 'employee' | 'vendo
 export type ReasonCode =
   | 'NONE'
   | 'WHERE_MCC_BLOCKED'
+  | 'WHERE_MERCHANT_BLOCKED'
   | 'BUDGET_EXCEEDED'
   | 'WHEN_EXPIRED'
   | 'TRIGGER_NOT_VERIFIED'
@@ -44,6 +45,15 @@ export interface Organisation {
   seatLimit: number;
   mrrInr: number;
   status: 'active' | 'suspended' | 'PENDING_PAYMENT' | 'ACTIVE';
+  kybStatus?: 'pending' | 'verified';
+  kybPan?: string | null;
+  kybCin?: string | null;
+  kybSignatoryName?: string | null;
+  bankAccountHolderName?: string | null;
+  bankName?: string | null;
+  bankAccountMasked?: string | null;
+  bankIfsc?: string | null;
+  kybVerifiedAt?: string | null;
 }
 
 export interface Plan {
@@ -89,6 +99,34 @@ export interface SubscriptionOrder {
   verifiedAt?: string | null;
 }
 
+export interface SubscriptionReceipt {
+  id: string;
+  receiptNumber: string;
+  orgId: string;
+  orgName?: string;
+  userId?: string | null;
+  subscriptionId?: string | null;
+  razorpayPaymentId: string;
+  razorpayOrderId: string;
+  razorpaySubscriptionId?: string | null;
+  planName: string;
+  billingCycle: string;
+  amountInr: number;
+  taxAmountInr: number;
+  totalAmountInr: number;
+  currency: string;
+  paymentMethod?: string | null;
+  paymentStatus: 'SUCCESS' | 'PENDING' | 'FAILED';
+  recipientEmail: string;
+  emailStatus: string;
+  emailSentAt?: string | null;
+  emailError?: string | null;
+  createdAt: string;
+  hasPdf: boolean;
+  subscriptionStartDate?: string;
+  subscriptionRenewalDate?: string;
+}
+
 export interface PolicyRules {
   who: {
     userIds: string[];
@@ -97,6 +135,8 @@ export interface PolicyRules {
   };
   where: {
     allowedMccs: string[];
+    blockedMccs?: string[];
+    mccMode?: 'allowlist' | 'blocklist';
     merchantAllowlist: string[];
     allowedLocations: string[];
   };
@@ -108,6 +148,11 @@ export interface PolicyRules {
   trigger: {
     type: 'none' | 'milestone' | 'invoice' | 'goods_receipt';
     requiresProof: boolean;
+  };
+  limits?: {
+    perTransactionInr?: number;
+    dailyInr?: number;
+    monthlyInr?: number;
   };
   onExpiry: 'refund_to_treasury';
 }
@@ -178,7 +223,18 @@ export interface Wallet {
   createdAt?: string;
   frozen: boolean;
   externalRef: string;
+  pinSet?: boolean;
 }
+
+export type RefundStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'WAITING_FOR_PENDING_TRANSACTIONS'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'RETRY_REQUIRED'
+  | 'ZERO_BALANCE'
+  | 'RECONCILIATION_REQUIRED';
 
 export interface Allocation {
   id: string;
@@ -186,14 +242,57 @@ export interface Allocation {
   policyId: string;
   policyName: string;
   walletId: string;
+  treasuryWalletId?: string | null;
   assigneeId: string;
   assigneeName: string;
   amountInr: number;
+  spentInr: number;
+  reservedInr: number;
+  kycLockedInr?: number;
+  refundedInr: number;
   remainingInr: number;
   expiresAt: string;
   autoRefundScheduled: boolean;
   rulesHash: string;
   status: 'active' | 'expired_refunded' | 'clawed_back' | 'completed';
+  refundStatus?: RefundStatus;
+  refundedAt?: string | null;
+  lastProcessingAttempt?: string | null;
+  processingReference?: string | null;
+  failureReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AllocationRefund {
+  id: string;
+  allocationId: string;
+  policyId: string;
+  policyName?: string;
+  orgId: string;
+  employeeId: string;
+  employeeName?: string;
+  department?: string;
+  employeeWalletId: string;
+  treasuryWalletId?: string | null;
+  treasuryWalletName?: string | null;
+  refundAmountInr: number;
+  allocatedInr?: number;
+  spentInr?: number;
+  reservedInr?: number;
+  remainingInr?: number;
+  allocationExpiry?: string;
+  policyExpiry?: string;
+  status: RefundStatus;
+  transactionId?: string | null;
+  journalReference?: string | null;
+  failureReason?: string | null;
+  attempts: number;
+  nextRetryAt?: string | null;
+  processingReference?: string | null;
+  lastProcessingAttempt?: string | null;
+  initiatedAt: string;
+  completedAt?: string | null;
 }
 
 export type BillCategory =
@@ -244,6 +343,14 @@ export interface EscrowMilestone {
   grnFileName?: string;
   submittedAt?: string;
   releasedAt?: string;
+  percentage?: number;
+  completionRequirements?: string;
+  requiredDocuments?: string;
+  submissionCount?: number;
+  rejectionReason?: string | null;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  releaseStatus?: string;
 }
 
 export interface EscrowDispute {
@@ -256,7 +363,38 @@ export interface EscrowDispute {
     text: string;
     timestamp: string;
   }>;
+  category?: string;
+  description?: string;
+  raisedById?: string | null;
+  raisedByName?: string | null;
+  raisedByRole?: string | null;
+  createdAt?: string;
+  resolvedAt?: string | null;
+  resolution?: string | null;
+  resolutionReason?: string | null;
+  frozenAmountInr?: number;
 }
+
+export type EscrowLifecycleStatus =
+  | 'DRAFT'
+  | 'PENDING_VENDOR_ACCEPTANCE'
+  | 'ACCEPTED'
+  | 'AWAITING_DEPOSIT'
+  | 'DEPOSIT_PENDING'
+  | 'FUNDED'
+  | 'IN_PROGRESS'
+  | 'MILESTONE_SUBMITTED'
+  | 'UNDER_REVIEW'
+  | 'RELEASE_PENDING'
+  | 'PARTIALLY_RELEASED'
+  | 'COMPLETED'
+  | 'DISPUTED'
+  | 'REFUND_PENDING'
+  | 'PARTIALLY_REFUNDED'
+  | 'REFUNDED'
+  | 'CANCELLED'
+  | 'EXPIRED'
+  | 'PAYMENT_FAILED';
 
 export interface Escrow {
   id: string;
@@ -271,6 +409,102 @@ export interface Escrow {
   status: 'locked' | 'partially_released' | 'released' | 'disputed';
   milestones: EscrowMilestone[];
   disputes: EscrowDispute[];
+  description?: string;
+  projectDetails?: string;
+  startDate?: string;
+  completionDate?: string;
+  depositDeadline?: string;
+  paymentConditions?: string;
+  disputeResolutionConditions?: string;
+  lifecycleStatus?: EscrowLifecycleStatus | string;
+  vendorAcceptedAt?: string | null;
+  vendorAcceptedBy?: string | null;
+  vendorRejectedAt?: string | null;
+  rejectionReason?: string | null;
+  agreementVersion?: number;
+  depositedAmountInr?: number;
+  refundedAmountInr?: number;
+  fundingTreasuryWalletId?: string | null;
+  fundingStatus?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface EscrowDocument {
+  id: string;
+  escrowId: string;
+  category: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedById: string;
+  uploadedByName: string;
+  uploadedAt: string;
+}
+
+export interface EscrowDeposit {
+  id: string;
+  escrowId: string;
+  amountInr: number;
+  mode: 'SIMULATED' | 'EXTERNAL';
+  provider: string;
+  providerReference?: string | null;
+  status: 'INITIATED' | 'PENDING' | 'PROCESSING' | 'SUCCESS' | 'FAILED' | 'CANCELLED';
+  idempotencyKey: string;
+  treasuryWalletId: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+  failureReason?: string | null;
+}
+
+export interface EscrowReleaseRequest {
+  id: string;
+  escrowId: string;
+  milestoneId: string;
+  amountInr: number;
+  status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'PROCESSING' | 'SUCCESS' | 'FAILED';
+  requestedById: string;
+  requestedByName: string;
+  requestedAt: string;
+  makerId: string;
+  checkerId?: string | null;
+  checkerName?: string | null;
+  approvedAt?: string | null;
+  rejectedAt?: string | null;
+  rejectionReason?: string | null;
+  idempotencyKey: string;
+  transactionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EscrowRefund {
+  id: string;
+  escrowId: string;
+  amountInr: number;
+  status: 'REQUESTED' | 'PENDING_APPROVAL' | 'APPROVED' | 'PROCESSING' | 'SUCCESS' | 'FAILED' | 'CANCELLED';
+  requestedById: string;
+  approvedById?: string | null;
+  reason: string;
+  idempotencyKey: string;
+  transactionId?: string | null;
+  treasuryWalletId?: string | null;
+  createdAt: string;
+  completedAt?: string | null;
+  failureReason?: string | null;
+}
+
+export interface EscrowStatusHistory {
+  id: string;
+  escrowId: string;
+  fromStatus?: string | null;
+  toStatus: string;
+  actorId: string;
+  actorName: string;
+  reason?: string | null;
+  timestamp: string;
 }
 
 export interface LedgerLine {
@@ -421,6 +655,12 @@ export interface NotificationItem {
 export interface MccCatalogItem {
   code: string;
   label: string;
+  category: string;
+  description: string;
+  examples: string;
+  status: 'active' | 'inactive';
+  source: string;
+  updatedAt: string;
 }
 
 export interface DemoQrMerchant {
@@ -429,6 +669,22 @@ export interface DemoQrMerchant {
   mcc: string;
   location: string;
   suggestedAmount: number;
+  merchantVpa?: string;
+}
+
+export interface MerchantRegistryEntry {
+  id: string;
+  orgId?: string | null;
+  merchantName: string;
+  merchantVpa: string;
+  merchantIdentifier?: string | null;
+  acquiringProvider: string;
+  verifiedMcc?: string | null;
+  verificationStatus: 'VERIFIED' | 'PENDING' | 'REJECTED' | 'UNVERIFIED';
+  verificationSource: string;
+  verifiedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ReasonCodeDoc {
@@ -497,6 +753,8 @@ export interface PlatformSettings {
   locale: string;
   otpExpirySeconds: number;
   otpLength: number;
+  otpResendCooldownSeconds: number;
+  otpMaxAttempts: number;
   sessionTtlDays: number;
   passwordResetExpiryMinutes: number;
   expiringSoonThresholdDays: number;

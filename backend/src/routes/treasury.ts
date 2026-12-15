@@ -85,6 +85,9 @@ treasuryRouter.post('/topup/create-order', async (req, res, next) => {
     if (!org) {
       throw new HttpError(404, 'Organisation not found.');
     }
+    if (org.kybStatus !== 'verified') {
+      throw new HttpError(409, 'Complete organisation KYB, bank account and Treasury wallet setup before topping up.');
+    }
 
     const wallet = findMasterTreasuryWallet(db, targetOrgId);
     if (!wallet) {
@@ -170,6 +173,10 @@ treasuryRouter.post('/topup/verify', (req, res, next) => {
 
     if (ctx.user.role !== 'super_admin' && topupRow.org_id !== ctx.orgId) {
       throw new HttpError(403, 'Cannot verify a treasury top-up belonging to another organisation.');
+    }
+    const topupOrg = getOrgById(db, topupRow.org_id);
+    if (!topupOrg || topupOrg.kybStatus !== 'verified') {
+      throw new HttpError(409, 'Organisation KYB and Treasury wallet setup must be completed before this top-up can be verified.');
     }
     if (orgId?.trim() && orgId.trim() !== topupRow.org_id) {
       throw new HttpError(400, 'orgId does not match the top-up order.');

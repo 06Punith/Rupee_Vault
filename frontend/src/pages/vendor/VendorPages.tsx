@@ -6,13 +6,15 @@ import {
     fetchTransactions,
     fetchVendors,
     replyToDispute,
+    requestEscrowRelease,
+    respondEscrowAgreement,
     submitMilestoneInvoice,
 } from '@/api';
 import { useAuthStore, useDbStore, useToastStore } from '@/store';
 import { calculateGst, formatINR } from '@/utils/currency';
 import { formatDateIN } from '@/utils/dates';
 import { PageHeader } from '@/components/layout/AppShell';
-import { Button, Card, Input, Select } from '@/components/ui/Primitives';
+import { Button, Card, Input, Modal, Select } from '@/components/ui/Primitives';
 import { EmptyState, FileUploader, StatCard, StatusBadge } from '@/components/shared/SharedComponents';
 
 export const VendorDashboard: React.FC = () => {
@@ -52,13 +54,35 @@ export const VendorDashboard: React.FC = () => {
 export const VendorEscrows: React.FC = () => {
     const { escrows, users } = useDbStore();
     const currentUserId = useAuthStore((s) => s.currentUserId);
+    const pushToast = useToastStore((s) => s.pushToast);
     const me = users.find((u) => u.id === currentUserId);
+    const [responseTarget, setResponseTarget] = React.useState<{ id: string; accept: boolean } | null>(null);
+    const [responseReason, setResponseReason] = React.useState('');
+    const [responding, setResponding] = React.useState(false);
 
     React.useEffect(() => {
         void fetchEscrows();
     }, []);
 
     const myEscrows = me?.vendorId ? escrows.filter((e) => e.vendorId === me.vendorId) : [];
+
+    const submitResponse = async () => {
+        if (!responseTarget) return;
+        setResponding(true);
+        try {
+            await respondEscrowAgreement(responseTarget.id, responseTarget.accept, responseReason.trim());
+            pushToast({
+                title: responseTarget.accept ? 'Agreement Accepted' : 'Agreement Rejected',
+                variant: responseTarget.accept ? 'success' : 'info',
+            });
+            setResponseTarget(null);
+            setResponseReason('');
+        } catch (e: any) {
+            pushToast({ title: 'Response Failed', description: e?.message || 'Unable to respond to agreement.', variant: 'error' });
+        } finally {
+            setResponding(false);
+        }
+    };
 
     return (
         <div>
@@ -69,20 +93,59 @@ export const VendorEscrows: React.FC = () => {
                 <div className="space-y-4">
                     {myEscrows.map((e) => {
                         const pct = e.totalAmountInr > 0 ? Math.round((e.releasedAmountInr / e.totalAmountInr) * 100) : 0;
+                        const pendingAcceptance = e.lifecycleStatus === 'PENDING_VENDOR_ACCEPTANCE';
                         return (
                             <Card key={e.id} className="p-5 space-y-3">
-                                <div className="flex items-center justify-between">
-                                    <h3 className="font-bold text-base">{e.title}</h3>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h3 className="font-bold text-base">{e.title}</h3>
+                                        <p className="text-[11px] text-ink-muted">
+                                            {e.id} • {e.lifecycleStatus?.replace(/_/g, ' ') || e.status}
+                                        </p>
+                                    </div>
                                     <StatusBadge status={e.status} />
                                 </div>
+                                {pendingAcceptance && (
+                                    <div className="flex flex-wrap gap-2 rounded-control border border-brand-blue/30 bg-brand-blue/5 p-3">
+                                        <Button size="sm" onClick={() => setResponseTarget({ id: e.id, accept: true })}>
+                                            Accept Agreement
+                                        </Button>
+                                        <Button size="sm" variant="danger" onClick={() => setResponseTarget({ id: e.id, accept: false })}>
+                                            Reject Agreement
+                                        </Button>
+                                    </div>
+                                )}
                                 <div className="w-full h-2.5 bg-surface-subtle rounded-full overflow-hidden">
                                     <div className="h-full bg-brand-gradient" style={{ width: `${pct}%` }} />
                                 </div>
                                 <div className="space-y-2 pt-2">
                                     {e.milestones.map((m) => (
-                                        <div key={m.id} className="flex items-center justify-between text-xs p-2.5 rounded-control bg-surface-subtle">
-                                            <span>{m.title} • {formatINR(m.amountInr)}</span>
-                                            <StatusBadge status={m.status} />
+                                        <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 text-xs p-2.5 rounded-control bg-surface-subtle">
+                                            <span>
+                                                {m.title} • {formatINR(m.amountInr)}
+                                                {m.releaseStatus && m.releaseStatus !== 'PENDING' && (
+                                                    <span className="ml-2 text-[11px] text-ink-muted">({m.releaseStatus.replace(/_/g, ' ')})</span>
+                                                )}
+                                            </span>
+                                            <span className="flex items-center gap-2">
+                                                <StatusBadge status={m.status} />
+                                                {m.status === 'submitted' && m.releaseStatus !== 'PENDING_APPROVAL' && m.releaseStatus !== 'SUCCESS' && (
+                                                    <Button
+                                                        size="sm"
+                                                        variant="secondary"
+                                                        onClick={async () => {
+                                                            try {
+                                                                await requestEscrowRelease(m.id);
+                                                                pushToast({ title: 'Release Requested', description: 'Awaiting Finance approval.', variant: 'success' });
+                                                            } catch (err: any) {
+                                                                pushToast({ title: 'Request Failed', description: err?.message || 'Unable to request release.', variant: 'error' });
+                                                            }
+                                                        }}
+                                                    >
+                                                        Request Release
+                                                    </Button>
+                                                )}
+                                            </span>
                                         </div>
                                     ))}
                                 </div>
@@ -91,6 +154,38 @@ export const VendorEscrows: React.FC = () => {
                     })}
                 </div>
             )}
+
+            <Modal
+                open={Boolean(responseTarget)}
+                onClose={() => setResponseTarget(null)}
+                title={responseTarget?.accept ? 'Accept Escrow Agreement' : 'Reject Escrow Agreement'}
+                subtitle={responseTarget?.accept ? 'Confirm the agreement terms to move it to deposit.' : 'Provide a reason so Finance can revise the agreement.'}
+            >
+                <div className="space-y-4">
+                    {!responseTarget?.accept && (
+                        <label className="block text-xs font-semibold text-ink-secondary">
+                            Rejection reason *
+                            <textarea
+                                value={responseReason}
+                                onChange={(ev) => setResponseReason(ev.target.value)}
+                                rows={4}
+                                className="mt-1.5 w-full rounded-control border border-line-strong bg-[var(--bg-input)] px-3 py-2 text-sm text-ink-primary focus:outline-none focus:ring-2 focus:ring-brand-blue/40"
+                                placeholder="Explain what needs to change in the agreement."
+                            />
+                        </label>
+                    )}
+                    <div className="flex justify-end gap-2">
+                        <Button variant="secondary" onClick={() => setResponseTarget(null)}>Cancel</Button>
+                        <Button
+                            loading={responding}
+                            disabled={Boolean(responseTarget && !responseTarget.accept && !responseReason.trim())}
+                            onClick={() => void submitResponse()}
+                        >
+                            {responseTarget?.accept ? 'Accept Agreement' : 'Reject Agreement'}
+                        </Button>
+                    </div>
+                </div>
+            </Modal>
         </div>
     );
 };

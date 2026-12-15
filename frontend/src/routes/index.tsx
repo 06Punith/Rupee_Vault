@@ -31,6 +31,8 @@ import {
     VendorDetail,
     VendorsList,
 } from '@/pages/finance/FinancePages';
+import { MccManagementPage } from '@/pages/finance/MccManagementPage';
+import { RefundMonitoringPage } from '@/pages/finance/RefundMonitoringPage';
 import {
     GstReportsPage,
     LedgerTrialBalance,
@@ -71,6 +73,7 @@ import {
     SettingsPage,
     SupportPortalPage,
 } from '@/pages/shared/SharedPages';
+import { SubscriptionBillingPage } from '@/pages/shared/SubscriptionBillingPage';
 
 const DashboardRedirect = () => {
     const { isAuthenticated, token, currentUserId } = useAuthStore();
@@ -119,6 +122,8 @@ export const router = createBrowserRouter([
 
             // Finance & Treasury
             { path: '/finance/dashboard', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><FinanceDashboard /></RoleGuard> },
+            { path: '/finance/mcc', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><MccManagementPage /></RoleGuard> },
+            { path: '/finance/refunds', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><RefundMonitoringPage /></RoleGuard> },
             { path: '/finance/treasury', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><TreasuryWallets /></RoleGuard> },
             { path: '/finance/allocations', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><AllocationsPage /></RoleGuard> },
             { path: '/finance/allocations/:id', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><AllocationDetail /></RoleGuard> },
@@ -152,6 +157,7 @@ export const router = createBrowserRouter([
 
             // Shared
             { path: '/app/audit-log', element: <RoleGuard allowedRoles={['org_admin', 'finance']}><AuditLogPage /></RoleGuard> },
+            { path: '/app/subscription', element: <RoleGuard allowedRoles={['org_admin', 'finance', 'super_admin']}><SubscriptionBillingPage /></RoleGuard> },
             { path: '/app/reason-codes', element: <RoleGuard allowedRoles={['super_admin', 'org_admin', 'finance', 'employee', 'vendor']}><ReasonCodesReference /></RoleGuard> },
             { path: '/app/support', element: <RoleGuard allowedRoles={['org_admin', 'finance', 'employee', 'vendor']}><SupportPortalPage /></RoleGuard> },
             { path: '/app/notifications', element: <RoleGuard allowedRoles={['super_admin', 'org_admin', 'finance', 'employee', 'vendor']}><NotificationsCentre /></RoleGuard> },

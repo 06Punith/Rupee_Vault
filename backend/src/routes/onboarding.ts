@@ -10,13 +10,14 @@ import {
   getRoleDefaultHome,
   mapOrgRow,
   mapUserRow,
-  mapWalletRow,
 } from '../db/repository.js';
 import { HttpError } from '../middleware/auth.js';
 import type { DeploymentTier, Plan } from '../types.js';
 import { generateSessionToken, hashPassword } from '../utils/crypto.js';
 import { createRazorpayClient, getRazorpayCredentials, verifyRazorpaySignature } from '../utils/razorpay.js';
 import { addDaysIso } from '../utils/rulesEngine.js';
+import { getEnvSetting } from '../utils/env.js';
+import { createSubscriptionReceiptForOrder } from '../services/subscriptionReceiptService.js';
 
 export const onboardingRouter = Router();
 
@@ -196,13 +197,70 @@ onboardingRouter.post('/create-order', async (req, res, next) => {
   }
 });
 
+onboardingRouter.post('/webhook', async (req, res, next) => {
+  try {
+    const db = getDb();
+    const secret = getEnvSetting('RAZORPAY_WEBHOOK_SECRET').trim();
+    if (!secret) throw new HttpError(503, 'Razorpay webhook secret is not configured.');
+    const rawBody = (req as any).rawBody as Buffer | undefined;
+    const signature = req.header('x-razorpay-signature') || '';
+    if (!rawBody || !signature) throw new HttpError(400, 'Missing Razorpay webhook signature or body.');
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expected, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      throw new HttpError(400, 'Invalid Razorpay webhook signature.');
+    }
+
+    const event = req.body as any;
+    if (!['payment.captured', 'order.paid'].includes(event?.event)) {
+      res.json({ received: true, ignored: true });
+      return;
+    }
+    const payment = event?.payload?.payment?.entity;
+    if (!payment?.id || !payment?.order_id) {
+      res.json({ received: true, ignored: true });
+      return;
+    }
+    const orderRow = db
+      .prepare('SELECT * FROM onboarding_orders WHERE razorpay_order_id = ?')
+      .get(payment.order_id) as any;
+    if (!orderRow) {
+      res.json({ received: true, ignored: true });
+      return;
+    }
+    db.prepare(
+      'UPDATE onboarding_orders SET razorpay_payment_id = COALESCE(razorpay_payment_id, ?) WHERE id = ?'
+    ).run(payment.id, orderRow.id);
+
+    // A receipt is generated only after the order has been verified/activated.
+    // This keeps the webhook idempotent and avoids activating a subscription from
+    // an unverified browser callback.
+    if (orderRow.status === 'ACTIVE') {
+      const admin = db
+        .prepare("SELECT id, name FROM users WHERE org_id = ? AND role = 'org_admin' ORDER BY rowid ASC LIMIT 1")
+        .get(orderRow.org_id) as { id: string; name: string } | undefined;
+      await createSubscriptionReceiptForOrder(db, {
+        orderRow,
+        paymentId: payment.id,
+        paymentMethod: payment.method,
+        userId: admin?.id,
+        actor: admin,
+      });
+    }
+    res.json({ received: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /**
  * POST /api/onboarding/verify-payment
  * Verifies Razorpay HMAC-SHA256 signature and atomically activates the org,
  * provisions its Master Treasury Wallet (ORG_POOL, 0 paise), activates the admin user,
  * and returns a session token + redirectUrl.
  */
-onboardingRouter.post('/verify-payment', (req, res, next) => {
+onboardingRouter.post('/verify-payment', async (req, res, next) => {
   try {
     const db = getDb();
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = (req.body || {}) as {
@@ -247,10 +305,7 @@ onboardingRouter.post('/verify-payment', (req, res, next) => {
       if (orderRow.status === 'ACTIVE' && orderRow.admin_user_id) {
         const existingOrg = getOrgById(db, orderRow.org_id);
         const existingUserRow = db.prepare('SELECT * FROM users WHERE id = ?').get(orderRow.admin_user_id) as any;
-        const existingWalletRow = db
-          .prepare("SELECT * FROM wallets WHERE org_id = ? AND wallet_type = 'ORG_POOL' LIMIT 1")
-          .get(orderRow.org_id) as any;
-        if (existingOrg && existingUserRow && existingWalletRow) {
+        if (existingOrg && existingUserRow) {
           const token = generateSessionToken();
           db.prepare(
             'INSERT INTO sessions (token, user_id, org_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)'
@@ -260,7 +315,7 @@ onboardingRouter.post('/verify-payment', (req, res, next) => {
             token,
             user: adminUser,
             org: existingOrg,
-            wallet: mapWalletRow(existingWalletRow),
+            wallet: null,
             redirectUrl: getRoleDefaultHome(db, adminUser.role),
           };
         }
@@ -273,53 +328,7 @@ onboardingRouter.post('/verify-payment', (req, res, next) => {
         WHERE id = ?
       `).run(plan.id, plan.maxUsers, monthlyMrrInr, orderRow.org_id);
 
-      // 2. Provision Master Treasury Wallet (ORG_POOL) initialized at 0 paise + companion Escrow Pool
-      let masterWalletRow = db
-        .prepare("SELECT * FROM wallets WHERE org_id = ? AND wallet_type = 'ORG_POOL' LIMIT 1")
-        .get(orderRow.org_id) as any;
-
-      if (!masterWalletRow) {
-        const masterWalletId = `wal-pool-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-        const escrowWalletId = `wal-esc-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-        const extSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-
-        db.prepare(`
-          INSERT INTO wallets (
-            id, org_id, owner_type, owner_id, owner_name, rail,
-            balance_inr, balance_paise, wallet_type, parent_wallet_id, token_rail, rules_json, created_at,
-            frozen, external_ref
-          )
-          VALUES (?, ?, 'treasury', ?, ?, 'e₹-W', 0, 0, 'ORG_POOL', NULL, 'e₹-W', '{}', ?, 0, ?)
-        `).run(
-          masterWalletId,
-          orderRow.org_id,
-          orderRow.org_id,
-          `${orderRow.company_name} Master Treasury (ORG_POOL)`,
-          now,
-          `CBDC-POOL-${extSuffix}`
-        );
-
-        db.prepare(`
-          INSERT INTO wallets (
-            id, org_id, owner_type, owner_id, owner_name, rail,
-            balance_inr, balance_paise, wallet_type, parent_wallet_id, token_rail, rules_json, created_at,
-            frozen, external_ref
-          )
-          VALUES (?, ?, 'escrow', ?, ?, 'e₹-W', 0, 0, 'ESCROW_POOL', ?, 'e₹-W', '{}', ?, 0, ?)
-        `).run(
-          escrowWalletId,
-          orderRow.org_id,
-          orderRow.org_id,
-          `${orderRow.company_name} Milestone Escrow Pool`,
-          masterWalletId,
-          now,
-          `CBDC-ESC-${extSuffix}`
-        );
-
-        masterWalletRow = db.prepare('SELECT * FROM wallets WHERE id = ?').get(masterWalletId) as any;
-      }
-
-      // 3. Create or activate the Admin User
+      // 2. Admin user is activated; KYB + Treasury wallet setup is completed by the org admin.
       let adminUserRow = db
         .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
         .get(orderRow.admin_email) as any;
@@ -413,10 +422,23 @@ onboardingRouter.post('/verify-payment', (req, res, next) => {
         token,
         user: adminUser,
         org: mapOrgRow(orgRow),
-        wallet: mapWalletRow(masterWalletRow),
+        wallet: null,
         redirectUrl: getRoleDefaultHome(db, adminUser.role),
       };
     })();
+
+    try {
+      await createSubscriptionReceiptForOrder(db, {
+        orderRow,
+        paymentId,
+        userId: provisioned.user.id,
+        actor: { id: provisioned.user.id, name: provisioned.user.name },
+      });
+    } catch (receiptErr) {
+      // Payment is already verified and persisted; a receipt/email failure must
+      // never turn a successful payment into a failure.
+      console.error('[Subscription receipt]', receiptErr);
+    }
 
     res.json({
       token: provisioned.token,

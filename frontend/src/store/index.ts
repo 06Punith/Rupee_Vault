@@ -269,6 +269,8 @@ const EMPTY_SETTINGS: PlatformSettings = {
   locale: 'en-IN',
   otpExpirySeconds: 300,
   otpLength: 6,
+  otpResendCooldownSeconds: 30,
+  otpMaxAttempts: 5,
   sessionTtlDays: 7,
   passwordResetExpiryMinutes: 30,
   expiringSoonThresholdDays: 7,

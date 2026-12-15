@@ -25,6 +25,7 @@ import type {
   MarketingSupportChannel,
   MarketingTestimonial,
   MarketingWorkflowItem,
+  MccCatalogItem,
   NavItemConfig,
   NotificationItem,
   Organisation,
@@ -111,6 +112,15 @@ export function mapOrgRow(row: any): Organisation {
     seatLimit: row.seat_limit,
     mrrInr: row.mrr_inr,
     status: row.status,
+    kybStatus: row.kyb_status || 'pending',
+    kybPan: row.kyb_pan || null,
+    kybCin: row.kyb_cin || null,
+    kybSignatoryName: row.kyb_signatory_name || null,
+    bankAccountHolderName: row.bank_account_holder_name || null,
+    bankName: row.bank_name || null,
+    bankAccountMasked: row.bank_account_masked || null,
+    bankIfsc: row.bank_ifsc || null,
+    kybVerifiedAt: row.kyb_verified_at || null,
   };
 }
 
@@ -139,6 +149,7 @@ export function mapWalletRow(w: any): Wallet {
     ...(w.created_at ? { createdAt: w.created_at } : {}),
     frozen: Boolean(w.frozen),
     externalRef: w.external_ref,
+    pinSet: Boolean(w.pin_hash),
   };
 }
 
@@ -152,11 +163,23 @@ export function mapAllocationRow(a: any): Allocation {
     assigneeId: a.assignee_id,
     assigneeName: a.assignee_name,
     amountInr: a.amount_inr,
+    spentInr: Number(a.spent_inr) || 0,
+    reservedInr: Number(a.reserved_inr) || 0,
+    kycLockedInr: Number(a.kyc_locked_inr) || 0,
+    refundedInr: Number(a.refunded_inr) || 0,
     remainingInr: a.remaining_inr,
     expiresAt: a.expires_at,
     autoRefundScheduled: Boolean(a.auto_refund_scheduled),
     rulesHash: a.rules_hash,
     status: a.status,
+    ...(a.treasury_wallet_id ? { treasuryWalletId: a.treasury_wallet_id } : { treasuryWalletId: null }),
+    ...(a.refund_status ? { refundStatus: a.refund_status } : {}),
+    ...(a.refunded_at ? { refundedAt: a.refunded_at } : {}),
+    ...(a.last_processing_attempt ? { lastProcessingAttempt: a.last_processing_attempt } : {}),
+    ...(a.processing_reference ? { processingReference: a.processing_reference } : {}),
+    ...(a.failure_reason ? { failureReason: a.failure_reason } : {}),
+    ...(a.created_at ? { createdAt: a.created_at } : {}),
+    ...(a.updated_at ? { updatedAt: a.updated_at } : {}),
   };
 }
 
@@ -292,9 +315,64 @@ export function getUsers(db: Database.Database, orgId?: string): User[] {
   return rows.map(mapUserRow);
 }
 
+export function provisionOrgTreasuryWallets(
+  db: Database.Database,
+  params: { orgId: string; orgName: string; pinHash: string }
+): { treasury: Wallet; escrow: Wallet } {
+  const now = new Date().toISOString();
+  let treasuryRow = db
+    .prepare("SELECT * FROM wallets WHERE org_id = ? AND wallet_type = 'ORG_POOL' LIMIT 1")
+    .get(params.orgId) as any;
+  if (treasuryRow) {
+    db.prepare('UPDATE wallets SET pin_hash = ? WHERE id = ?').run(params.pinHash, treasuryRow.id);
+    treasuryRow = db.prepare('SELECT * FROM wallets WHERE id = ?').get(treasuryRow.id);
+  } else {
+    const treasuryId = `wal-pool-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO wallets (
+        id, org_id, owner_type, owner_id, owner_name, rail, balance_inr, balance_paise,
+        wallet_type, parent_wallet_id, token_rail, rules_json, created_at, frozen, external_ref, pin_hash
+      ) VALUES (?, ?, 'treasury', ?, ?, 'e₹-W', 0, 0, 'ORG_POOL', NULL, 'e₹-W', '{}', ?, 0, ?, ?)
+    `).run(
+      treasuryId,
+      params.orgId,
+      params.orgId,
+      `${params.orgName} Master Treasury (ORG_POOL)`,
+      now,
+      `CBDC-W-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      params.pinHash
+    );
+    treasuryRow = db.prepare('SELECT * FROM wallets WHERE id = ?').get(treasuryId) as any;
+  }
+
+  let escrowRow = db
+    .prepare("SELECT * FROM wallets WHERE org_id = ? AND wallet_type = 'ESCROW_POOL' LIMIT 1")
+    .get(params.orgId) as any;
+  if (!escrowRow) {
+    const escrowId = `wal-esc-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+    db.prepare(`
+      INSERT INTO wallets (
+        id, org_id, owner_type, owner_id, owner_name, rail, balance_inr, balance_paise,
+        wallet_type, parent_wallet_id, token_rail, rules_json, created_at, frozen, external_ref, pin_hash
+      ) VALUES (?, ?, 'escrow', ?, ?, 'e₹-W', 0, 0, 'ESCROW_POOL', ?, 'e₹-W', '{}', ?, 0, ?, ?)
+    `).run(
+      escrowId,
+      params.orgId,
+      params.orgId,
+      `${params.orgName} Milestone Escrow Pool`,
+      treasuryRow.id,
+      now,
+      `CBDC-ESC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      params.pinHash
+    );
+    escrowRow = db.prepare('SELECT * FROM wallets WHERE id = ?').get(escrowId) as any;
+  }
+  return { treasury: mapWalletRow(treasuryRow), escrow: mapWalletRow(escrowRow) };
+}
+
 export function ensureEmployeeSubWallet(
   db: Database.Database,
-  params: { orgId: string; userId: string; userName: string }
+  params: { orgId: string; userId: string; userName: string; frozen?: boolean }
 ): Wallet {
   const existing = db
     .prepare("SELECT * FROM wallets WHERE org_id = ? AND owner_type = 'employee' AND owner_id = ? LIMIT 1")
@@ -326,7 +404,7 @@ export function ensureEmployeeSubWallet(
       balance_inr, balance_paise, wallet_type, parent_wallet_id, token_rail, rules_json, created_at,
       frozen, external_ref
     )
-    VALUES (?, ?, 'employee', ?, ?, 'e₹-R', 0, 0, 'EMPLOYEE_SUB', ?, 'e₹-R', '{}', ?, 0, ?)
+    VALUES (?, ?, 'employee', ?, ?, 'e₹-R', 0, 0, 'EMPLOYEE_SUB', ?, 'e₹-R', '{}', ?, ?, ?)
   `).run(
     walletId,
     params.orgId,
@@ -334,6 +412,7 @@ export function ensureEmployeeSubWallet(
     `${params.userName} (${params.userId})`,
     master?.id ?? null,
     now,
+    params.frozen ? 1 : 0,
     extRef
   );
 
@@ -347,7 +426,7 @@ export function ensureOrgEmployeeWallets(db: Database.Database, orgId?: string):
         .prepare(
           `SELECT u.id, u.org_id, u.name
            FROM users u
-           WHERE u.org_id = ? AND u.role = 'employee' AND u.status = 'active'
+           WHERE u.org_id = ? AND u.role = 'employee' AND u.status = 'active' AND u.kyc_status = 'verified'
              AND NOT EXISTS (
                SELECT 1 FROM wallets w
                WHERE w.org_id = u.org_id AND w.owner_type = 'employee' AND w.owner_id = u.id
@@ -358,7 +437,7 @@ export function ensureOrgEmployeeWallets(db: Database.Database, orgId?: string):
         .prepare(
           `SELECT u.id, u.org_id, u.name
            FROM users u
-           WHERE u.role = 'employee' AND u.status = 'active'
+           WHERE u.role = 'employee' AND u.status = 'active' AND u.kyc_status = 'verified'
              AND NOT EXISTS (
                SELECT 1 FROM wallets w
                WHERE w.org_id = u.org_id AND w.owner_type = 'employee' AND w.owner_id = u.id
@@ -523,6 +602,14 @@ export function getEscrowById(db: Database.Database, id: string): Escrow | null 
     ...(m.grn_file_name ? { grnFileName: m.grn_file_name } : {}),
     ...(m.submitted_at ? { submittedAt: m.submitted_at } : {}),
     ...(m.released_at ? { releasedAt: m.released_at } : {}),
+    percentage: Number(m.percentage) || 0,
+    completionRequirements: m.completion_requirements || '',
+    requiredDocuments: m.required_documents || '',
+    submissionCount: Number(m.submission_count) || 0,
+    releaseStatus: m.release_status || 'PENDING',
+    ...(m.rejection_reason ? { rejectionReason: m.rejection_reason } : {}),
+    ...(m.approved_by ? { approvedBy: m.approved_by } : {}),
+    ...(m.approved_at ? { approvedAt: m.approved_at } : {}),
   }));
 
   const disputes = (
@@ -541,6 +628,16 @@ export function getEscrowById(db: Database.Database, id: string): Escrow | null 
       reason: d.reason,
       status: d.status,
       messages: msgs,
+      category: d.category || 'GENERAL',
+      description: d.description || '',
+      ...(d.raised_by_id ? { raisedById: d.raised_by_id } : {}),
+      ...(d.raised_by_name ? { raisedByName: d.raised_by_name } : {}),
+      ...(d.raised_by_role ? { raisedByRole: d.raised_by_role } : {}),
+      ...(d.created_at ? { createdAt: d.created_at } : {}),
+      ...(d.resolved_at ? { resolvedAt: d.resolved_at } : {}),
+      ...(d.resolution ? { resolution: d.resolution } : {}),
+      ...(d.resolution_reason ? { resolutionReason: d.resolution_reason } : {}),
+      frozenAmountInr: Number(d.frozen_amount_inr) || 0,
     };
   });
 
@@ -557,6 +654,25 @@ export function getEscrowById(db: Database.Database, id: string): Escrow | null 
     status: row.status,
     milestones,
     disputes,
+    description: row.description || '',
+    projectDetails: row.project_details || '',
+    startDate: row.start_date || '',
+    completionDate: row.completion_date || '',
+    depositDeadline: row.deposit_deadline || '',
+    paymentConditions: row.payment_conditions || '',
+    disputeResolutionConditions: row.dispute_resolution_conditions || '',
+    lifecycleStatus: row.lifecycle_status || 'FUNDED',
+    ...(row.vendor_accepted_at ? { vendorAcceptedAt: row.vendor_accepted_at } : {}),
+    ...(row.vendor_accepted_by ? { vendorAcceptedBy: row.vendor_accepted_by } : {}),
+    ...(row.vendor_rejected_at ? { vendorRejectedAt: row.vendor_rejected_at } : {}),
+    ...(row.rejection_reason ? { rejectionReason: row.rejection_reason } : {}),
+    agreementVersion: Number(row.agreement_version) || 1,
+    depositedAmountInr: Number(row.deposited_amount_inr) || 0,
+    refundedAmountInr: Number(row.refunded_amount_inr) || 0,
+    ...(row.funding_treasury_wallet_id ? { fundingTreasuryWalletId: row.funding_treasury_wallet_id } : {}),
+    fundingStatus: row.funding_status || 'UNFUNDED',
+    ...(row.created_at ? { createdAt: row.created_at } : {}),
+    ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
   };
 }
 
@@ -809,6 +925,8 @@ export function getPlatformSettings(db: Database.Database): PlatformSettings {
     locale: str('locale', 'en-IN'),
     otpExpirySeconds: num('otpExpirySeconds', 300),
     otpLength: num('otpLength', 6),
+    otpResendCooldownSeconds: num('otpResendCooldownSeconds', 30),
+    otpMaxAttempts: num('otpMaxAttempts', 5),
     sessionTtlDays: num('sessionTtlDays', 7),
     passwordResetExpiryMinutes: num('passwordResetExpiryMinutes', 30),
     expiringSoonThresholdDays: num('expiringSoonThresholdDays', 7),
@@ -954,23 +1072,213 @@ export function deleteUserSavedView(db: Database.Database, userId: string, viewI
   return res.changes > 0;
 }
 
+export interface MccCatalogQuery {
+  search?: string;
+  category?: string;
+  status?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface MccCatalogPage {
+  items: MccCatalogItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  categories: string[];
+  sources: string[];
+  lastUpdated: string | null;
+}
+
+export interface MccCatalogInput {
+  code: string;
+  label: string;
+  category?: string;
+  description?: string;
+  examples?: string;
+  status?: 'active' | 'inactive';
+  source?: string;
+}
+
+function mapMccCatalogRow(row: any): MccCatalogItem {
+  return {
+    code: row.code,
+    label: row.label,
+    category: row.category || 'Other',
+    description: row.description || '',
+    examples: row.examples || '',
+    status: row.status === 'inactive' ? 'inactive' : 'active',
+    source: row.source || 'Rupee Vault seed',
+    updatedAt: row.updated_at || '',
+  };
+}
+
+export function getMccCatalogItem(db: Database.Database, code: string): MccCatalogItem | undefined {
+  const row = db
+    .prepare(
+      'SELECT code, label, category, description, examples, status, source, updated_at FROM mcc_catalog WHERE code = ?'
+    )
+    .get(code.trim());
+  return row ? mapMccCatalogRow(row) : undefined;
+}
+
+export function getMccCatalogPage(db: Database.Database, query: MccCatalogQuery = {}): MccCatalogPage {
+  const where: string[] = [];
+  const params: any[] = [];
+  const search = query.search?.trim();
+  if (search) {
+    where.push('(code LIKE ? OR label LIKE ? OR category LIKE ? OR description LIKE ? OR examples LIKE ?)');
+    const like = `%${search}%`;
+    params.push(like, like, like, like, like);
+  }
+  if (query.category?.trim()) {
+    where.push('category = ?');
+    params.push(query.category.trim());
+  }
+  if (query.status === 'active' || query.status === 'inactive') {
+    where.push('status = ?');
+    params.push(query.status);
+  }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const pageSize = Math.min(2000, Math.max(1, Number(query.pageSize) || 10));
+  const total = (db.prepare(`SELECT COUNT(*) AS c FROM mcc_catalog ${whereSql}`).get(...params) as { c: number }).c;
+  const maxPage = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(maxPage, Math.max(1, Number(query.page) || 1));
+  const items = (
+    db
+      .prepare(
+        `SELECT code, label, category, description, examples, status, source, updated_at
+         FROM mcc_catalog ${whereSql}
+         ORDER BY code ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, pageSize, (page - 1) * pageSize) as any[]
+  ).map(mapMccCatalogRow);
+
+  const categories = (
+    db.prepare("SELECT DISTINCT category FROM mcc_catalog WHERE category <> '' ORDER BY category ASC").all() as any[]
+  ).map((r) => r.category as string);
+  const sources = (
+    db.prepare("SELECT DISTINCT source FROM mcc_catalog WHERE source <> '' ORDER BY source ASC").all() as any[]
+  ).map((r) => r.source as string);
+  const lastUpdated = (db.prepare('SELECT MAX(updated_at) AS ts FROM mcc_catalog').get() as { ts: string | null }).ts;
+
+  return { items, total, page, pageSize, categories, sources, lastUpdated };
+}
+
+export function upsertMccCatalogItem(db: Database.Database, input: MccCatalogInput): MccCatalogItem {
+  const code = input.code.trim();
+  const existing = getMccCatalogItem(db, code);
+  const now = new Date().toISOString();
+  if (existing) {
+    db.prepare(
+      `UPDATE mcc_catalog
+       SET label = ?, category = ?, description = ?, examples = ?, status = ?, source = ?, updated_at = ?
+       WHERE code = ?`
+    ).run(
+      input.label.trim() || existing.label,
+      input.category?.trim() || existing.category,
+      input.description !== undefined ? input.description.trim() : existing.description,
+      input.examples !== undefined ? input.examples.trim() : existing.examples,
+      input.status || existing.status,
+      input.source?.trim() || existing.source,
+      now,
+      code
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO mcc_catalog (code, label, category, description, examples, status, source, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      code,
+      input.label.trim() || `MCC ${code}`,
+      input.category?.trim() || 'Other',
+      input.description?.trim() || '',
+      input.examples?.trim() || '',
+      input.status || 'active',
+      input.source?.trim() || 'Finance manual entry',
+      now
+    );
+  }
+  return getMccCatalogItem(db, code)!;
+}
+
+export function importMccCatalogRows(
+  db: Database.Database,
+  rows: MccCatalogInput[],
+  source: string
+): { inserted: number; updated: number; skipped: number } {
+  const stmt = db.prepare(
+    `INSERT INTO mcc_catalog (code, label, category, description, examples, status, source, updated_at)
+     VALUES (@code, @label, @category, @description, @examples, @status, @source, @updatedAt)
+     ON CONFLICT(code) DO UPDATE SET
+       label = excluded.label,
+       category = excluded.category,
+       description = excluded.description,
+       examples = excluded.examples,
+       status = excluded.status,
+       source = excluded.source,
+       updated_at = excluded.updated_at`
+  );
+  const exists = db.prepare('SELECT 1 AS x FROM mcc_catalog WHERE code = ?');
+  const now = new Date().toISOString();
+  let inserted = 0;
+  let updated = 0;
+  let skipped = 0;
+  db.transaction(() => {
+    for (const row of rows) {
+      const code = String(row.code || '').trim();
+      if (!/^\d{4}$/.test(code)) {
+        skipped += 1;
+        continue;
+      }
+      const isExisting = Boolean(exists.get(code));
+      stmt.run({
+        code,
+        label: row.label?.trim() || `MCC ${code}`,
+        category: row.category?.trim() || 'Other',
+        description: row.description?.trim() || '',
+        examples: row.examples?.trim() || '',
+        status: row.status === 'inactive' ? 'inactive' : 'active',
+        source: row.source?.trim() || source,
+        updatedAt: now,
+      });
+      if (isExisting) updated += 1;
+      else inserted += 1;
+    }
+  })();
+  return { inserted, updated, skipped };
+}
+
 export function getReferenceData(db: Database.Database): ReferenceData {
-  const mccCatalog = (db.prepare('SELECT code, label FROM mcc_catalog ORDER BY rowid ASC').all() as any[]).map((m) => ({
-    code: m.code,
-    label: m.label,
-  }));
+  const mccCatalog = (
+    db
+      .prepare(
+        "SELECT code, label, category, description, examples, status, source, updated_at FROM mcc_catalog ORDER BY code ASC"
+      )
+      .all() as any[]
+  ).map(mapMccCatalogRow);
   const allLocs = db.prepare('SELECT name, is_outside_geofence FROM location_options ORDER BY sort_order ASC').all() as any[];
   const locationOptions = allLocs.filter((l) => !l.is_outside_geofence).map((l) => l.name as string);
   const geofenceTestLocations = allLocs.filter((l) => Boolean(l.is_outside_geofence)).map((l) => l.name as string);
 
   const demoQrMerchants = (
-    db.prepare('SELECT id, merchant_name, mcc, location, suggested_amount FROM demo_qr_merchants ORDER BY rowid ASC').all() as any[]
+    db
+      .prepare(
+        `SELECT q.id, q.merchant_name, q.mcc, q.location, q.suggested_amount,
+                m.merchant_vpa, m.verification_status
+         FROM demo_qr_merchants q
+         LEFT JOIN merchant_registry m ON m.id = q.id
+         ORDER BY q.rowid ASC`
+      )
+      .all() as any[]
   ).map((q) => ({
     id: q.id,
     merchantName: q.merchant_name,
     mcc: q.mcc,
     location: q.location,
     suggestedAmount: q.suggested_amount,
+    ...(q.merchant_vpa ? { merchantVpa: q.merchant_vpa } : {}),
   }));
   const reasonDocRows = db.prepare('SELECT code, rule, title, description, remediation FROM reason_code_docs ORDER BY rowid ASC').all() as any[];
   const reasonCodeDocs: ReferenceData['reasonCodeDocs'] = {};
